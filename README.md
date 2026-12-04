@@ -2,6 +2,9 @@
 
 JoyPair is a small Rust desktop app for pairing and waking Nintendo Switch Joy-Con (L), Joy-Con (R), and Pro Controllers on Windows 11. The UI is built with [GPUI](https://gpui.rs), and there is also a CLI companion (`joypair-cli.exe`) for scripted pairing and debugging.
 
+> [!NOTE]
+> **Built largely with AI assistance.** Most of the code, reverse engineering, and documentation in this repository was written with AI coding agents, directed, tested on real hardware, and reviewed by a human. Everything is open source under MIT, so feel free to inspect, audit, or build it from source yourself.
+
 Windows has a long-standing Bluetooth quirk where Joy-Cons pair fine once, go to sleep, and then refuse to wake back up on a normal button press on certain adapters (especially Realtek). JoyPair gives you two ways to deal with that:
 
 1. **Instant Wake Mode (Direct HCI):** Talks directly to a USB Bluetooth adapter over Microsoft's inbox `WinUSB.sys` driver instead of going through Windows `bthport.sys`. Pair each Joy-Con once, and pressing any normal button wakes it in about 350 to 460 ms. No Zadig, no test-signing, no custom kernel drivers, and no bundled proprietary firmware. Works best with a cheap dedicated USB Bluetooth dongle so your PC's built-in Bluetooth stays free for headphones and mice.
