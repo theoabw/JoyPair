@@ -1,4 +1,8 @@
-# JoyPair
+<p align="center">
+  <img src="resources/joypair.png" width="128" height="128" alt="JoyPair logo">
+</p>
+
+<h1 align="center">JoyPair</h1>
 
 JoyPair is a small Rust desktop app for pairing and waking Nintendo Switch Joy-Con (L), Joy-Con (R), and Pro Controllers on Windows 11. The UI is built with [GPUI](https://gpui.rs), and there is also a CLI companion (`joypair-cli.exe`) for scripted pairing and debugging.
 
