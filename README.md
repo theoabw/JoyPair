@@ -1,70 +1,60 @@
 # JoyPair
 
-A lightweight, 100% pure-Rust (MIT-licensed) desktop utility for pairing and waking Nintendo Switch Joy-Con (L), Joy-Con (R), and Pro Controllers on Windows 11 — built with [GPUI](https://gpui.rs), the GPU-accelerated Rust UI framework behind Zed.
+JoyPair is a small Rust desktop app for pairing and waking Nintendo Switch Joy-Con (L), Joy-Con (R), and Pro Controllers on Windows 11. The UI is built with [GPUI](https://gpui.rs), and there is also a CLI companion (`joypair-cli.exe`) for scripted pairing and debugging.
 
-JoyPair offers **two modes** so you can choose between zero driver changes or instant, console-like button-press wake:
+Windows has a long-standing Bluetooth quirk where Joy-Cons pair fine once, go to sleep, and then refuse to wake back up on a normal button press on certain adapters (especially Realtek). JoyPair gives you two ways to deal with that:
 
-1. **Instant Wake Mode (Direct HCI — Recommended with a dedicated USB Bluetooth dongle):** Bypasses Windows `bthport.sys`'s forced Master role-switch bug using Microsoft's inbox `WinUSB.sys` driver (no Zadig, no paid signing, no test-signing, no proprietary firmware redistribution). Pair each Joy-Con once, then press **any normal button** to wake them in **~350–460 ms** with Nintendo Switch-style P1–P4 player LEDs, background system-tray operation, and optional Xbox 360 virtual gamepad output via ViGEmBus.
-2. **Standard Windows Bluetooth Mode:** Zero driver changes. Uses Windows' built-in Bluetooth stack with honest link/HID state reporting plus opt-in **Immediate unpairing** and **Automatic pairing** for adapters that cannot reconnect sleeping Joy-Cons under Windows.
+1. **Instant Wake Mode (Direct HCI):** Talks directly to a USB Bluetooth adapter over Microsoft's inbox `WinUSB.sys` driver instead of going through Windows `bthport.sys`. Pair each Joy-Con once, and pressing any normal button wakes it in about 350 to 460 ms. No Zadig, no test-signing, no custom kernel drivers, and no bundled proprietary firmware. Works best with a cheap dedicated USB Bluetooth dongle so your PC's built-in Bluetooth stays free for headphones and mice.
+2. **Standard Windows Bluetooth Mode:** Leaves your drivers completely alone. Uses the normal Windows Bluetooth stack, shows separate status for pairing, link state, and HID, and includes opt-in immediate unpairing and auto-pairing if your adapter needs a fresh SYNC every time.
 
-A console companion (`joypair-cli.exe`) is also included for scripted pairing, input testing, and Direct HCI diagnostics.
+## Quick start (Instant Wake Mode)
 
----
+1. Plug in a dedicated USB Bluetooth dongle if you have one (something like an ASUS USB-BT500, TP-Link UB500, or a CSR8510 dongle). That way your built-in Bluetooth keeps working normally for everything else.
+2. Run `joypair.exe` and pick **Instant Wake Mode** in **Settings** (or use the setup card on the **Controllers** screen).
+3. Click **Set up this dongle...** and approve the UAC prompt. JoyPair binds that dongle to Microsoft's built-in `WinUSB.sys` while leaving the OEM driver in Windows `DriverStore`. You can switch it back anytime with **Restore Windows BT**.
+4. Click **+ Pair Joy-Con**, hold the small **SYNC** button on each rail until the LEDs cycle, and wait a couple of seconds for them to pair. Link keys are stored encrypted with Windows DPAPI under `%LOCALAPPDATA%\JoyPair\direct-hci\`.
+5. After that, press any normal button on a sleeping Joy-Con to wake it up. Closing the window hides JoyPair to the system tray (you can also turn on **Start JoyPair when I sign in** in **Settings**).
 
-## Quick Start (Instant Wake Mode)
+If you only have a single built-in Bluetooth adapter, you can still bind it under **Advanced**. Just keep in mind that Windows Bluetooth will be offline for other peripherals until you click **Restore Windows BT**, and Windows may occasionally ask for a reboot if `BTHUSB` refuses to unload in place.
 
-1. Plug in a dedicated secondary USB Bluetooth dongle (recommended, e.g. ASUS USB-BT500 or a CSR8510/Realtek RTL8761B dongle) so your PC's built-in Bluetooth stays untouched for headphones, mice, and keyboards.
-2. Launch `joypair.exe` and choose **Instant Wake Mode** in **Settings** (or follow the one-time setup card on the **Controllers** tab).
-3. Click **Set up this dongle...** and approve the one-time UAC prompt. JoyPair binds that adapter to Microsoft's inbox `WinUSB.sys` while keeping your OEM driver untouched in Windows `DriverStore` — you can revert anytime in one click with **Restore Windows BT**.
-4. Click **+ Pair Joy-Con**, hold the small **SYNC** button on each Joy-Con rail until its lights cycle, and let them pair. Link keys are saved DPAPI-encrypted in `%LOCALAPPDATA%\JoyPair\direct-hci\`.
-5. Done! From then on, press **any normal button** (not SYNC) on a sleeping Joy-Con to wake it automatically. Closing the window hides JoyPair to the system tray (optional **Start JoyPair when I sign in** in **Settings**).
+## Hardware compatibility
 
-> **Using your built-in Bluetooth adapter instead?** Available under **Advanced** if you only have one Bluetooth radio. Binding your sole adapter pauses Windows Bluetooth for other peripherals until you click **Restore Windows BT**, and Windows may occasionally require a restart if it refuses to unload `BTHUSB` in-place.
+Direct HCI is still young. Here is what has actually been tested on real hardware versus what is expected to work:
 
----
-
-## Hardware Compatibility (Instant Wake Mode)
-
-| Adapter / Platform | Warm Boot | Cold Boot (after power-off) | Status |
+| Adapter / platform | Warm boot | Cold boot (after full power-off) | Status |
 | --- | --- | --- | --- |
-| **ASUS USB-BT500 (`0B05:190E`, Realtek RTL8761B)** — Windows | Verified (4 Joy-Cons, ~350–460 ms wakes) | Verified | **Live-verified (Recommended)** |
-| **Built-in Realtek RTL8851BE (`0BDA:B850`)** — Windows | Verified (~1.5 s dual pair, fast wakes) | Verified (`RTBTCore` v2 `DriverStore` loader) | **Live-verified** |
-| **Other Realtek (`0BDA:*`, TP-Link UB500) & ROM dongles (CSR8510 / Barrot)** — Windows | Supported | Supported (v1/v2 `.bin`/`.dat` or ROM) | **Expected to work (untested)** |
-| **Intel (`8087:*`), Broadcom (`0A5C:*`), MediaTek (`0E8D:*`)** — Windows | Expected to work | Cold-boot firmware upload not yet implemented | **Experimental** |
-| **Linux (`HCI_CHANNEL_USER`)** | Compiles cleanly (`btusb` loads firmware) | Compiles cleanly | **Experimental (needs live test + `uinput`)** |
+| ASUS USB-BT500 (`0B05:190E`, Realtek RTL8761B) on Windows | Verified (4 Joy-Cons, ~350-460 ms wakes) | Verified | Tested (recommended) |
+| Built-in Realtek RTL8851BE (`0BDA:B850`) on Windows | Verified (~1.5 s dual pair, fast wakes) | Verified (`RTBTCore` v2 `DriverStore` loader) | Tested |
+| Other Realtek USB (`0BDA:*`, TP-Link UB500) and ROM dongles (CSR8510 / Barrot) on Windows | Supported | Supported (v1/v2 `.bin`/`.dat` or ROM) | Untested, expected to work |
+| Intel (`8087:*`), Broadcom (`0A5C:*`), MediaTek (`0E8D:*`) on Windows | Expected to work | Cold-boot firmware upload not implemented yet | Experimental |
+| Linux (`HCI_CHANNEL_USER`) | Compiles cleanly (`btusb` handles firmware) | Compiles cleanly | Untested, no `uinput` pad output yet |
 
-Standard Windows Bluetooth Mode works on any Windows 11 Bluetooth adapter with zero driver changes.
+Standard Windows Bluetooth Mode works with any Windows 11 Bluetooth adapter and does not touch drivers.
 
----
+## Virtual Xbox 360 gamepad and input tester
 
-## Virtual Xbox 360 Gamepad & Input Tester (Optional)
+Controller input features are optional and live under **Settings**:
 
-JoyPair includes an optional controller input pipeline (off by default unless enabled in **Settings**):
+- Each connected Joy-Con card stays compact by default (icon, wake time, battery). Click **Test inputs** on any controller to expand live sticks, buttons, and raw gyro/accel values.
+- Turning on **Virtual Xbox 360 controller** uses [ViGEmBus](https://github.com/ViGEm/ViGEmBus) to expose your Joy-Cons as an XInput pad. You can merge Left + Right into one controller (both show Player 1 LED 1, like on a Switch) or split them into separate pads with sequential P1-P4 LEDs. There is also a toggle to swap A/B and X/Y labels.
+- Leave the virtual gamepad off if you play through Steam Input or a game with native Joy-Con support, otherwise you will get double input. ViGEmBus must be installed separately; JoyPair never installs kernel drivers for you.
 
-- **Collapsed per-controller input tester:** Click **Test inputs** on any connected Joy-Con card to inspect live sticks, buttons, battery, and raw IMU data without cluttering the main view.
-- **Virtual Xbox 360 controller ([ViGEmBus](https://github.com/ViGEm/ViGEmBus)):** Exposes connected Joy-Cons as an XInput Xbox 360 gamepad — either **merged** (Left + Right as one controller, both showing Player 1 LED 1) or **separate** (individual controllers with sequential P1–P4 LEDs), with optional A/B and X/Y label swap.
-- Keep virtual gamepad **off** for Steam Input or games with native Joy-Con support to avoid duplicate input. ViGEmBus is an optional, separately installed kernel driver; JoyPair never installs it for you.
+Not implemented yet: DSU motion server (UDP 26760), HD rumble, stick/IMU calibration, key remapping, and DualShock 4 emulation.
 
-Not yet implemented: DSU motion server (UDP 26760), HD rumble, stick/IMU calibration, key remapping, and DualShock 4 emulation.
-
-Controller input protocol and mapping behavior were informed by [BetterJoy](https://github.com/Davidobot/BetterJoy) by David Khachaturov (MIT). JoyPair is not affiliated with BetterJoy. See [NOTICE](NOTICE) for attribution.
-
----
+The HID report layout and mapping logic were informed by [BetterJoy](https://github.com/Davidobot/BetterJoy) by David Khachaturov (MIT). JoyPair is not affiliated with BetterJoy. See [NOTICE](NOTICE) for details.
 
 ## Standard Windows Bluetooth Mode
 
-If you prefer not to switch drivers on any Bluetooth adapter:
+If you want to stay on stock Windows Bluetooth:
 
 1. Switch to **Standard Windows Bluetooth** in **Settings**.
-2. Hold **SYNC** on a Joy-Con, wait for `Joy-Con (L)` or `Joy-Con (R)` to appear, and click **Pair**.
-3. Windows pairing, Bluetooth link state, and HID availability are reported as separate evidence so JoyPair never claims a saved pairing is connected when it isn't.
-4. For adapters where Windows fails to reconnect sleeping Joy-Cons, you can opt in to **Unpair when a controller disconnects** and/or **Automatically pair any discovered Joy-Con** in **Settings** (both off by default).
+2. Hold **SYNC** on a Joy-Con, wait for `Joy-Con (L)` or `Joy-Con (R)` to show up, and click **Pair**.
+3. Pairing status, Bluetooth link state, and HID availability are tracked separately so the UI never pretends a saved pairing is live when it isn't.
+4. For adapters that drop sleeping Joy-Cons permanently under Windows, you can turn on **Unpair when a controller disconnects** and/or **Automatically pair any discovered Joy-Con** in **Settings** (both off by default).
 
----
+## CLI (`joypair-cli`)
 
-## Console Companion (`joypair-cli`)
-
-Run in PowerShell from the executable folder:
+Run from PowerShell in the folder containing `joypair-cli.exe`:
 
 ```powershell
 # Standard Windows Bluetooth
@@ -81,42 +71,34 @@ Run in PowerShell from the executable folder:
 .\joypair-cli.exe direct run --pair --virtual --sleep-on-exit
 ```
 
----
+## Files, privacy, and logs
 
-## Settings, Privacy & Diagnostics
+- Config: `%LOCALAPPDATA%\JoyPair\config.ini`
+- Direct HCI link keys: `%LOCALAPPDATA%\JoyPair\direct-hci\keys_<ADAPTER_MAC>.bin` (Windows DPAPI encrypted on Windows, `0600` file permissions on Linux). Link keys are never printed in logs.
+- Driver rollback info: `%LOCALAPPDATA%\JoyPair\direct-hci\driver-backups.ini`
+- Logs: `%LOCALAPPDATA%\JoyPair\logs\` (set `RUST_LOG=joypair=debug` for extra detail). Check logs before posting them publicly since they include controller names and Bluetooth addresses.
 
-- **Config:** `%LOCALAPPDATA%\JoyPair\config.ini`
-- **Direct HCI link keys:** `%LOCALAPPDATA%\JoyPair\direct-hci\keys_<ADAPTER_MAC>.bin` — encrypted with Windows DPAPI (`CryptProtectData`, tied to your Windows user account) on Windows, `0600` permissions on Linux. Link keys are redacted in all logs and `Debug` output.
-- **Driver rollback backups:** `%LOCALAPPDATA%\JoyPair\direct-hci\driver-backups.ini`
-- **Logs:** `%LOCALAPPDATA%\JoyPair\logs\` (`RUST_LOG=joypair=debug` for verbose output). Review logs before sharing publicly, as they contain Bluetooth device addresses/names.
+## Building from source
 
----
-
-## Build from Source
-
-Install stable Rust 1.99+ and the Windows SDK / Visual Studio C++ Build Tools on Windows:
+You need Rust 1.99+ and the Windows SDK / Visual Studio C++ Build Tools on Windows. Make sure `fxc.exe` from the Windows SDK is on `PATH` for release builds (GPUI precompiles its HLSL shaders in release mode):
 
 ```powershell
 cargo test --locked
 cargo build --locked --release --bins
 ```
 
-Outputs: `target\release\joypair.exe` and `target\release\joypair-cli.exe`. No installer or administrator rights are required to run (UAC is only requested on demand when clicking Bind/Restore WinUSB).
+This produces `target\release\joypair.exe` and `target\release\joypair-cli.exe`. You do not need to run them as administrator; UAC is only requested if you click Bind or Restore WinUSB.
 
-### Linux design preview
+On Linux, you can preview the UI layout without Bluetooth using:
 
 ```sh
 JOYPAIR_PREVIEW=1 cargo run
 ```
 
-Draws sample controllers from `src/ui/preview.rs` without touching Bluetooth.
+## Docs
 
----
-
-## Further Reading
-
-- [Direct HCI architecture & hardware compatibility](docs/direct-hci-architecture.md)
-- [Reconnection experiments & `bthport.sys` investigation](docs/reconnect-experiments.md)
+- [Direct HCI architecture and compatibility](docs/direct-hci-architecture.md)
+- [Reconnection experiments and `bthport.sys` notes](docs/reconnect-experiments.md)
 - [Windows Bluetooth API notes](docs/windows-api-notes.md)
 - [Hardware validation checklist](docs/hardware-validation.md)
 - [Acceptance checks](ACCEPTANCE.md)
