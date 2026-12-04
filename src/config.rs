@@ -1,0 +1,275 @@
+//! Small persisted settings file. This never stores pairing state or secrets.
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// High-level connection mode chosen by the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AppMode {
+    /// Standard Windows Bluetooth stack (with optional immediate unpair + auto-pair on SYNC).
+    #[default]
+    WindowsBluetooth,
+    /// Dedicated Direct HCI host over inbox WinUSB (Windows) or HCI_CHANNEL_USER (Linux)
+    /// for ~270 ms normal-button wakes.
+    DirectHci,
+}
+
+impl AppMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WindowsBluetooth => "windows",
+            Self::DirectHci => "direct_hci",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "windows" | "standard" | "native" => Some(Self::WindowsBluetooth),
+            "direct_hci" | "direct" | "instant" => Some(Self::DirectHci),
+            _ => None,
+        }
+    }
+}
+
+/// Settings shared by the window and the Bluetooth worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Selected connection mode (`windows` or `direct_hci`).
+    pub mode: AppMode,
+    /// Opt-in: remove the Windows pairing as soon as a known Joy-Con loses its
+    /// link, so the next SYNC-mode appearance can be paired again.
+    pub auto_repair: bool,
+    /// Opt-in: pair any unpaired Joy-Con that appears in pairing mode, not only
+    /// the controller whose pairing was just removed.
+    pub auto_pair_any: bool,
+    /// Opt-in: read HID input reports from connected controllers.
+    pub input_monitoring: bool,
+    /// Opt-in: expose a virtual Xbox 360 controller through ViGEmBus.
+    pub virtual_gamepad: bool,
+    /// Present a left and right Joy-Con as one virtual gamepad.
+    pub merge_joycons: bool,
+    /// Swap the printed A/B and X/Y labels instead of preserving positions.
+    pub swap_ab_xy: bool,
+    /// Put connected Direct HCI controllers to sleep (`0x06 0x00`) when stopping Direct HCI.
+    pub direct_hci_sleep_on_stop: bool,
+    /// Start JoyPair minimized in the tray at OS login.
+    pub start_with_windows: bool,
+    /// Hide to the system tray instead of quitting when closing the window in Direct HCI mode.
+    pub minimize_to_tray: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mode: AppMode::WindowsBluetooth,
+            auto_repair: false,
+            auto_pair_any: false,
+            input_monitoring: false,
+            virtual_gamepad: false,
+            merge_joycons: true,
+            swap_ab_xy: false,
+            direct_hci_sleep_on_stop: true,
+            start_with_windows: false,
+            minimize_to_tray: true,
+        }
+    }
+}
+
+/// Directory used for logs and settings, matching the diagnostic log location.
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+        .join("JoyPair")
+}
+
+fn config_path() -> PathBuf {
+    data_dir().join("config.ini")
+}
+
+impl Config {
+    pub fn load() -> Self {
+        Self::load_from(&config_path())
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&config_path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        Self::parse(&text)
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("Couldn't create settings folder: {error}"))?;
+        }
+        let text = format!(
+            "mode={}\nauto_repair={}\nauto_pair_any={}\ninput_monitoring={}\nvirtual_gamepad={}\nmerge_joycons={}\nswap_ab_xy={}\ndirect_hci_sleep_on_stop={}\nstart_with_windows={}\nminimize_to_tray={}\n",
+            self.mode.as_str(),
+            self.auto_repair,
+            self.auto_pair_any,
+            self.input_monitoring,
+            self.virtual_gamepad,
+            self.merge_joycons,
+            self.swap_ab_xy,
+            self.direct_hci_sleep_on_stop,
+            self.start_with_windows,
+            self.minimize_to_tray
+        );
+        fs::write(path, text).map_err(|error| format!("Couldn't save settings: {error}"))
+    }
+
+    /// Tolerant key=value parser. Unknown keys and malformed values keep defaults.
+    pub fn parse(text: &str) -> Self {
+        let mut config = Self::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim().trim_matches('"');
+            match key.as_str() {
+                "mode" => {
+                    if let Some(parsed) = AppMode::parse(value) {
+                        config.mode = parsed;
+                    }
+                }
+                "auto_repair" => {
+                    if let Some(parsed) = parse_bool(value) {
+                        config.auto_repair = parsed;
+                    }
+                }
+                "auto_pair_any" => {
+                    if let Some(parsed) = parse_bool(value) {
+                        config.auto_pair_any = parsed;
+                    }
+                }
+                "input_monitoring" => {
+                    if let Some(parsed) = parse_bool(value) {
+                        config.input_monitoring = parsed;
+                    }
+                }
+                "virtual_gamepad" => {
+                    if let Some(parsed) = parse_bool(value) {
+                        config.virtual_gamepad = parsed;
+                    }
+                }
+                "merge_joycons" => {
+                    if let Some(parsed) = parse_bool(value) {
+                        config.merge_joycons = parsed;
+                    }
+                }
+                "swap_ab_xy" => {
+                    if let Some(parsed) = parse_bool(value) {
+                        config.swap_ab_xy = parsed;
+                    }
+                }
+                "direct_hci_sleep_on_stop" => {
+                    if let Some(parsed) = parse_bool(value) {
+                        config.direct_hci_sleep_on_stop = parsed;
+                    }
+                }
+                "start_with_windows" => {
+                    if let Some(parsed) = parse_bool(value) {
+                        config.start_with_windows = parsed;
+                    }
+                }
+                "minimize_to_tray" => {
+                    if let Some(parsed) = parse_bool(value) {
+                        config.minimize_to_tray = parsed;
+                    }
+                }
+                // Older builds stored a grace period. Unpairing is immediate
+                // now, so the key is accepted and ignored.
+                "grace_seconds" => {}
+                _ => {}
+            }
+        }
+        config
+    }
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_safe_and_reversible() {
+        let config = Config::default();
+        assert!(!config.auto_repair);
+        assert!(!config.auto_pair_any);
+        assert!(!config.input_monitoring);
+        assert!(!config.virtual_gamepad);
+        assert!(config.merge_joycons);
+        assert!(!config.swap_ab_xy);
+    }
+
+    #[test]
+    fn parses_settings_and_ignores_noise() {
+        let config = Config::parse(
+            "# comment\nauto_repair=YES\nauto_pair_any=on\ninput_monitoring=yes\nvirtual_gamepad=1\nmerge_joycons=off\nswap_ab_xy=true\nunknown=1\nmalformed line\n",
+        );
+        assert!(config.auto_repair);
+        assert!(config.auto_pair_any);
+        assert!(config.input_monitoring);
+        assert!(config.virtual_gamepad);
+        assert!(!config.merge_joycons);
+        assert!(config.swap_ab_xy);
+
+        let config = Config::parse("auto_repair=0\nauto_pair_any=not-a-bool\n");
+        assert!(!config.auto_repair);
+        assert!(!config.auto_pair_any);
+    }
+
+    #[test]
+    fn legacy_grace_period_is_ignored() {
+        let config = Config::parse("auto_repair=true\ngrace_seconds=10\n");
+        assert!(config.auto_repair);
+        assert!(!config.auto_pair_any);
+    }
+
+    #[test]
+    fn round_trip_preserves_values() {
+        let path = std::env::temp_dir().join(format!(
+            "joypair-config-{}-{}.ini",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = Config {
+            mode: AppMode::DirectHci,
+            auto_repair: true,
+            auto_pair_any: true,
+            input_monitoring: true,
+            virtual_gamepad: true,
+            merge_joycons: false,
+            swap_ab_xy: true,
+            direct_hci_sleep_on_stop: false,
+            start_with_windows: true,
+            minimize_to_tray: false,
+        };
+        config.save_to(&path).unwrap();
+        assert_eq!(Config::load_from(&path), config);
+        let _ = fs::remove_file(&path);
+    }
+}

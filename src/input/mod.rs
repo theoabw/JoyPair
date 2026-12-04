@@ -1,0 +1,308 @@
+//! Opt-in controller input monitoring and virtual gamepad output.
+//!
+//! HID access is available on Windows. The report parser and the gamepad
+//! mapping are platform-neutral and unit-tested on every host.
+
+#[cfg_attr(not(windows), allow(dead_code))]
+mod mapping;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod protocol;
+#[cfg(windows)]
+mod windows;
+
+use std::sync::{
+    Arc, Mutex,
+    mpsc::{self, Sender},
+};
+
+pub use mapping::GamepadState;
+pub use protocol::{
+    Buttons, ControllerKind, ImuSample, Link, ParsedReport, Stick, parse_standard_report,
+};
+
+use crate::config::Config;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControllerInput {
+    /// Stable HID path used by the worker and by UI element ids.
+    pub key: String,
+    pub kind: ControllerKind,
+    pub link: Link,
+    /// 0, 2, 4, 6 or 8.
+    pub battery: u8,
+    pub charging: bool,
+    pub buttons: Buttons,
+    pub left_stick: Stick,
+    pub right_stick: Stick,
+    pub imu: Option<ImuSample>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GamepadOutput {
+    pub label: String,
+    pub plugged: bool,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputSettings {
+    pub monitoring: bool,
+    pub virtual_gamepad: bool,
+    pub merge_joycons: bool,
+    pub swap_ab_xy: bool,
+}
+
+impl Default for InputSettings {
+    fn default() -> Self {
+        Self {
+            monitoring: false,
+            virtual_gamepad: false,
+            merge_joycons: true,
+            swap_ab_xy: false,
+        }
+    }
+}
+
+impl InputSettings {
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            monitoring: config.input_monitoring,
+            virtual_gamepad: config.virtual_gamepad,
+            merge_joycons: config.merge_joycons,
+            swap_ab_xy: config.swap_ab_xy,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InputSnapshot {
+    pub supported: bool,
+    pub monitoring: bool,
+    pub virtual_gamepad: bool,
+    pub merge_joycons: bool,
+    pub swap_ab_xy: bool,
+    pub driver_available: bool,
+    pub controllers: Vec<ControllerInput>,
+    pub outputs: Vec<GamepadOutput>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
+
+impl InputSnapshot {
+    pub fn unsupported(settings: InputSettings) -> Self {
+        Self {
+            supported: false,
+            monitoring: settings.monitoring,
+            virtual_gamepad: settings.virtual_gamepad,
+            merge_joycons: settings.merge_joycons,
+            swap_ab_xy: settings.swap_ab_xy,
+            driver_available: false,
+            controllers: Vec::new(),
+            outputs: Vec::new(),
+            error: Some("Input monitoring is available on Windows 11 only.".into()),
+            notice: None,
+        }
+    }
+
+    pub fn empty(settings: InputSettings) -> Self {
+        Self {
+            supported: true,
+            monitoring: settings.monitoring,
+            virtual_gamepad: settings.virtual_gamepad,
+            merge_joycons: settings.merge_joycons,
+            swap_ab_xy: settings.swap_ab_xy,
+            driver_available: false,
+            controllers: Vec::new(),
+            outputs: Vec::new(),
+            error: None,
+            notice: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum InputCommand {
+    SetSettings(InputSettings),
+    Rescan,
+}
+
+#[derive(Clone)]
+pub struct InputService {
+    shared: Arc<Mutex<InputSnapshot>>,
+    commands: Sender<InputCommand>,
+}
+
+impl InputService {
+    pub fn start(settings: InputSettings) -> Self {
+        let snapshot = Arc::new(Mutex::new(InputSnapshot::empty(settings)));
+        let (commands, command_rx) = mpsc::channel();
+        #[cfg(windows)]
+        {
+            let shared = snapshot.clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name("joypair-input".into())
+                .spawn(move || windows::run(shared, command_rx, settings))
+                && let Ok(mut snapshot) = snapshot.lock()
+            {
+                snapshot.error = Some(format!("Couldn't start input monitoring: {error}"));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            drop(command_rx);
+            if let Ok(mut snapshot) = snapshot.lock() {
+                *snapshot = InputSnapshot::unsupported(settings);
+            }
+        }
+        Self {
+            shared: snapshot,
+            commands,
+        }
+    }
+
+    pub fn snapshot(&self) -> InputSnapshot {
+        self.shared
+            .lock()
+            .map(|snapshot| snapshot.clone())
+            .unwrap_or_else(|_| InputSnapshot::unsupported(InputSettings::default()))
+    }
+
+    pub fn update_settings(&self, settings: InputSettings) {
+        let _ = self.commands.send(InputCommand::SetSettings(settings));
+    }
+
+    pub fn rescan(&self) {
+        let _ = self.commands.send(InputCommand::Rescan);
+    }
+}
+
+/// Apply a decoded `0x30` standard input report onto a `ControllerInput` state.
+pub fn apply_parsed_report(input: &mut ControllerInput, parsed: ParsedReport) {
+    input.battery = parsed.battery;
+    input.charging = parsed.charging;
+    input.buttons = parsed.buttons;
+    if matches!(
+        input.kind,
+        ControllerKind::JoyConLeft | ControllerKind::ProController
+    ) {
+        input.left_stick = parsed.left_stick;
+    }
+    if matches!(
+        input.kind,
+        ControllerKind::JoyConRight | ControllerKind::ProController
+    ) {
+        input.right_stick = parsed.right_stick;
+    }
+    if parsed.imu.is_some() {
+        input.imu = parsed.imu;
+    }
+}
+
+/// Reusable virtual gamepad sink (ViGEmBus Xbox 360 on Windows; no-op stub on
+/// non-Windows until Linux `uinput` output is added).
+pub struct VirtualGamepadSink {
+    #[cfg(windows)]
+    inner: windows::VirtualPads,
+}
+
+impl VirtualGamepadSink {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(windows)]
+            inner: windows::VirtualPads::new(),
+        }
+    }
+
+    pub fn driver_available(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.driver_available
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub fn error(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            self.inner.error()
+        }
+        #[cfg(not(windows))]
+        {
+            Some("Virtual gamepad output is currently Windows (ViGEmBus) only.".into())
+        }
+    }
+
+    pub fn outputs(&self) -> Vec<GamepadOutput> {
+        #[cfg(windows)]
+        {
+            self.inner.outputs()
+        }
+        #[cfg(not(windows))]
+        {
+            Vec::new()
+        }
+    }
+
+    pub fn sync(
+        &mut self,
+        enabled: bool,
+        settings: &InputSettings,
+        controllers: &[ControllerInput],
+    ) {
+        #[cfg(windows)]
+        {
+            self.inner.sync(enabled, settings, controllers);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (enabled, settings, controllers);
+        }
+    }
+}
+
+impl Default for VirtualGamepadSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_snapshot_is_explicit_and_preserves_settings() {
+        let settings = InputSettings {
+            monitoring: true,
+            virtual_gamepad: true,
+            merge_joycons: false,
+            swap_ab_xy: true,
+        };
+        let snapshot = InputSnapshot::unsupported(settings);
+        assert!(!snapshot.supported);
+        assert!(snapshot.monitoring);
+        assert!(snapshot.virtual_gamepad);
+        assert!(!snapshot.merge_joycons);
+        assert!(snapshot.error.is_some());
+        assert!(snapshot.controllers.is_empty());
+    }
+
+    #[test]
+    fn settings_round_trip_from_config() {
+        let config = Config {
+            input_monitoring: true,
+            virtual_gamepad: true,
+            merge_joycons: false,
+            swap_ab_xy: true,
+            ..Config::default()
+        };
+        let settings = InputSettings::from_config(&config);
+        assert!(settings.monitoring);
+        assert!(settings.virtual_gamepad);
+        assert!(!settings.merge_joycons);
+        assert!(settings.swap_ab_xy);
+    }
+}

@@ -1,0 +1,45 @@
+JoyPair includes an optional controller input and virtual gamepad layer.
+
+BetterJoy
+---------
+The input behavior, controller mapping, and XInput approach were informed by
+BetterJoy, an MIT-licensed compatibility layer for Nintendo Switch controllers:
+
+  BetterJoy
+  Copyright (c) 2018 David Khachaturov
+
+  https://github.com/Davidobot/BetterJoy
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+JoyPair is not affiliated with BetterJoy.
+
+Protocol references
+-------------------
+The HID report layout and controller subcommands follow the public
+Nintendo_Switch_Reverse_Engineering notes by dekuNukem:
+
+  https://github.com/dekuNukem/Nintendo_Switch_Reverse_Engineering
+
+Third-party Rust crates
+-----------------------
+- hidapi-rs, MIT, for native Windows HID access.
+- vigem-client, MIT, for the ViGEmBus client protocol.
+- ViGEmBus, by Nefarius Software Solutions, is a separate optional kernel
+  driver. It is not bundled or installed by JoyPair.

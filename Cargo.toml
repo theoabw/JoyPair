@@ -1,0 +1,68 @@
+[package]
+name = "joypair"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.99"
+description = "A small Windows 11 Joy-Con Bluetooth pairing utility with a GPUI interface"
+license = "MIT"
+default-run = "joypair"
+
+[[bin]]
+name = "joypair"
+path = "src/main.rs"
+
+[[bin]]
+name = "joypair-cli"
+path = "src/bin/joypair-cli.rs"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dependencies]
+# The window is drawn with GPUI, the GPU-accelerated framework behind Zed and
+# Discord's native Rust client. X11 keeps the Linux design preview buildable;
+# the Windows backend never uses it.
+gpui = { version = "0.2.2", default-features = false, features = ["x11", "windows-manifest"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std"] }
+# gpui_http_client -> zed-async-tar -> xattr 0.2.3 references libc::ENOATTR,
+# which libc removed in 0.2.191. Pin the newest libc that still has it.
+libc = "=0.2.180"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Devices_Enumeration",
+    "Devices_Bluetooth",
+    "Devices_HumanInterfaceDevice",
+    "Devices_Radios",
+    "Foundation",
+    "Foundation_Collections",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Devices_Bluetooth",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Usb",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+tray-icon = "0.21"
+windows-future = "0.3"
+windows-collections = "0.3"
+# Native Windows HID backend, no C toolchain. Joy-Con and Pro Controller input.
+hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
+# ViGEmBus client, implemented with the driver's device IOCTLs. The driver is
+# optional and installed separately by the user.
+vigem-client = "0.1.4"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

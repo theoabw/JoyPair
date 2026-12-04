@@ -1,0 +1,948 @@
+//! Background worker service for Direct HCI, mirroring `crate::input::InputService`
+//! so the GPUI desktop window can manage Direct HCI adapters, pairing mode,
+//! live Joy-Con input, and ViGEmBus virtual gamepad output without blocking the UI.
+
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender},
+    },
+    time::{Duration, Instant},
+};
+
+use crate::input::{
+    Buttons, ControllerInput, ControllerKind, GamepadOutput, InputSettings, Link, Stick,
+    VirtualGamepadSink, apply_parsed_report,
+};
+
+use super::{
+    AdapterInfo, BdAddr, DirectHciEvent, HciTransport, firmware, hci::HciHost, list_adapters,
+    open_transport,
+};
+
+const MAX_LOG_LINES: usize = 32;
+
+/// Summary of a controller stored in the active adapter's DPAPI/`0600` `KeyStore`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairedSummary {
+    pub addr: BdAddr,
+    pub kind: Option<ControllerKind>,
+    pub connected: bool,
+    pub last_reconnect_ms: Option<u32>,
+}
+
+/// Immutable snapshot polled by the GPUI window on its 50 ms refresh tick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectHciSnapshot {
+    pub supported: bool,
+    pub auto_run: bool,
+    pub running: bool,
+    pub ready: bool,
+    pub driver_busy: bool,
+    pub pairing_mode: bool,
+    pub pairing_seconds_left: Option<u32>,
+    pub adapters: Vec<AdapterInfo>,
+    pub selected_adapter: Option<AdapterInfo>,
+    pub local_addr: Option<BdAddr>,
+    pub firmware_status: Option<String>,
+    pub paired_controllers: Vec<PairedSummary>,
+    pub controllers: Vec<ControllerInput>,
+    pub reconnect_ms_by_key: BTreeMap<String, u32>,
+    pub virtual_gamepad: bool,
+    pub merge_joycons: bool,
+    pub swap_ab_xy: bool,
+    pub driver_available: bool,
+    pub outputs: Vec<GamepadOutput>,
+    pub logs: Vec<String>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
+
+impl DirectHciSnapshot {
+    pub fn initial(settings: InputSettings) -> Self {
+        Self {
+            supported: cfg!(any(windows, target_os = "linux")),
+            auto_run: false,
+            running: false,
+            ready: false,
+            driver_busy: false,
+            pairing_mode: false,
+            pairing_seconds_left: None,
+            adapters: Vec::new(),
+            selected_adapter: None,
+            local_addr: None,
+            firmware_status: None,
+            paired_controllers: Vec::new(),
+            controllers: Vec::new(),
+            reconnect_ms_by_key: BTreeMap::new(),
+            virtual_gamepad: settings.virtual_gamepad,
+            merge_joycons: settings.merge_joycons,
+            swap_ab_xy: settings.swap_ab_xy,
+            driver_available: false,
+            outputs: Vec::new(),
+            logs: Vec::new(),
+            error: None,
+            notice: None,
+        }
+    }
+}
+
+/// Commands sent from the GPUI thread to the Direct HCI background thread.
+#[derive(Clone, Debug)]
+pub enum DirectHciCommand {
+    RefreshAdapters,
+    SetAutoRun {
+        enabled: bool,
+        adapter_id: Option<String>,
+        sleep_on_stop: bool,
+    },
+    Start {
+        adapter_id: Option<String>,
+        pairing_mode: bool,
+    },
+    Stop {
+        sleep_controllers: bool,
+    },
+    SetPairingMode(bool),
+    BeginPairingWindow {
+        duration_secs: u64,
+    },
+    CancelPairingWindow,
+    SleepAll,
+    ForgetController(BdAddr),
+    SetInputSettings(InputSettings),
+    BindWinUsb {
+        instance_id: String,
+    },
+    RestoreWindowsBluetooth {
+        instance_id: String,
+    },
+    DismissError,
+}
+
+#[derive(Clone)]
+pub struct DirectHciService {
+    shared: Arc<Mutex<DirectHciSnapshot>>,
+    commands: Sender<DirectHciCommand>,
+}
+
+impl DirectHciService {
+    pub fn start(settings: InputSettings) -> Self {
+        let snapshot = Arc::new(Mutex::new(DirectHciSnapshot::initial(settings)));
+        let (commands, command_rx) = mpsc::channel();
+        let shared = snapshot.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("joypair-direct-hci".into())
+            .spawn(move || run_worker(shared, command_rx, settings))
+            && let Ok(mut guard) = snapshot.lock()
+        {
+            guard.error = Some(format!("Couldn't start Direct HCI worker: {error}"));
+        }
+        Self {
+            shared: snapshot,
+            commands,
+        }
+    }
+
+    pub fn snapshot(&self) -> DirectHciSnapshot {
+        self.shared
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| DirectHciSnapshot::initial(InputSettings::default()))
+    }
+
+    pub fn send(&self, command: DirectHciCommand) {
+        let _ = self.commands.send(command);
+    }
+
+    pub fn refresh_adapters(&self) {
+        self.send(DirectHciCommand::RefreshAdapters);
+    }
+
+    pub fn set_auto_run(&self, enabled: bool, adapter_id: Option<String>, sleep_on_stop: bool) {
+        self.send(DirectHciCommand::SetAutoRun {
+            enabled,
+            adapter_id,
+            sleep_on_stop,
+        });
+    }
+
+    pub fn start_host(&self, adapter_id: Option<String>, pairing_mode: bool) {
+        self.send(DirectHciCommand::Start {
+            adapter_id,
+            pairing_mode,
+        });
+    }
+
+    pub fn stop_host(&self, sleep_controllers: bool) {
+        self.send(DirectHciCommand::Stop { sleep_controllers });
+    }
+
+    pub fn set_pairing_mode(&self, enabled: bool) {
+        self.send(DirectHciCommand::SetPairingMode(enabled));
+    }
+
+    pub fn begin_pairing_window(&self, duration_secs: u64) {
+        self.send(DirectHciCommand::BeginPairingWindow { duration_secs });
+    }
+
+    pub fn cancel_pairing_window(&self) {
+        self.send(DirectHciCommand::CancelPairingWindow);
+    }
+
+    pub fn sleep_all(&self) {
+        self.send(DirectHciCommand::SleepAll);
+    }
+
+    pub fn forget_controller(&self, addr: BdAddr) {
+        self.send(DirectHciCommand::ForgetController(addr));
+    }
+
+    pub fn update_input_settings(&self, settings: InputSettings) {
+        self.send(DirectHciCommand::SetInputSettings(settings));
+    }
+
+    pub fn dismiss_error(&self) {
+        self.send(DirectHciCommand::DismissError);
+    }
+
+    pub fn bind_winusb(&self, instance_id: String) {
+        self.send(DirectHciCommand::BindWinUsb { instance_id });
+    }
+
+    pub fn restore_windows_bluetooth(&self, instance_id: String) {
+        self.send(DirectHciCommand::RestoreWindowsBluetooth { instance_id });
+    }
+}
+
+struct ActiveSession {
+    transport: Box<dyn HciTransport>,
+    host: HciHost,
+    adapter: AdapterInfo,
+    firmware_status: String,
+    pairing_mode: bool,
+    pairing_deadline: Option<Instant>,
+    live: BTreeMap<BdAddr, ControllerInput>,
+    reconnect_ms: HashMap<BdAddr, u32>,
+}
+
+struct WorkerState {
+    settings: InputSettings,
+    adapters: Vec<AdapterInfo>,
+    virtual_pads: VirtualGamepadSink,
+    logs: VecDeque<String>,
+    error: Option<String>,
+    notice: Option<String>,
+    driver_busy: bool,
+    auto_run: bool,
+    preferred_adapter_id: Option<String>,
+    next_auto_probe: Instant,
+    active: Option<ActiveSession>,
+}
+
+impl WorkerState {
+    fn new(settings: InputSettings) -> Self {
+        let mut state = Self {
+            settings,
+            adapters: Vec::new(),
+            virtual_pads: VirtualGamepadSink::new(),
+            logs: VecDeque::with_capacity(MAX_LOG_LINES),
+            error: None,
+            notice: None,
+            driver_busy: false,
+            auto_run: false,
+            preferred_adapter_id: None,
+            next_auto_probe: Instant::now(),
+            active: None,
+        };
+        state.refresh_adapters();
+        state
+    }
+
+    fn push_log(&mut self, line: impl Into<String>) {
+        let line = line.into();
+        tracing::info!(target: "joypair::direct_hci", "{line}");
+        if self.logs.len() >= MAX_LOG_LINES {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(line);
+    }
+
+    fn refresh_adapters(&mut self) {
+        match list_adapters() {
+            Ok(mut adapters) => {
+                // While we own an active WinUSB handle, re-probing that same
+                // device returns Access Denied because WinUSB handles are
+                // exclusive. Keep the active adapter's healthy metadata intact.
+                if let Some(session) = &self.active {
+                    let mut matched = false;
+                    for adapter in &mut adapters {
+                        let same_inst = adapter.instance_id.is_some()
+                            && adapter.instance_id == session.adapter.instance_id;
+                        if same_inst || adapter.id.eq_ignore_ascii_case(&session.adapter.id) {
+                            *adapter = session.adapter.clone();
+                            adapter.direct_ready = true;
+                            adapter.driver_hint = "WinUSB (Direct HCI active)".into();
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        let mut active_info = session.adapter.clone();
+                        active_info.direct_ready = true;
+                        active_info.driver_hint = "WinUSB (Direct HCI active)".into();
+                        adapters.insert(0, active_info);
+                    }
+                }
+                self.adapters = adapters;
+            }
+            Err(error) => {
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn start_session(&mut self, adapter_id: Option<String>, pairing_mode: bool) {
+        self.stop_session(false);
+        self.error = None;
+        self.notice = None;
+        self.refresh_adapters();
+
+        let (mut transport, adapter) = match open_transport(adapter_id.as_deref()) {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+
+        self.push_log(format!(
+            "Opened {} ({:04X}:{:04X}) via {}",
+            adapter.label, adapter.vid, adapter.pid, adapter.driver_hint
+        ));
+
+        let fw_status = match firmware::ensure_adapter_firmware(&mut *transport, &adapter, &[]) {
+            Ok(text) => {
+                self.push_log(format!("Firmware: {text}"));
+                text
+            }
+            Err(error) => {
+                let msg = format!("Firmware initialization failed: {error}");
+                self.push_log(msg.clone());
+                self.error = Some(msg);
+                return;
+            }
+        };
+
+        let mut host = HciHost::new(pairing_mode);
+        let _ = host.set_merge_joycons(&mut *transport, self.settings.merge_joycons);
+        if let Err(error) = host.start(&mut *transport) {
+            self.error = Some(format!("HCI_Reset failed: {error}"));
+            return;
+        }
+
+        self.notice = Some(format!("Starting Direct HCI on {}...", adapter.label));
+        self.active = Some(ActiveSession {
+            transport,
+            host,
+            adapter,
+            firmware_status: fw_status,
+            pairing_mode,
+            pairing_deadline: None,
+            live: BTreeMap::new(),
+            reconnect_ms: HashMap::new(),
+        });
+    }
+
+    fn stop_session(&mut self, sleep_controllers: bool) {
+        if let Some(mut session) = self.active.take() {
+            if sleep_controllers && !session.live.is_empty() {
+                match session.host.sleep_all(&mut *session.transport) {
+                    Ok(count) if count > 0 => {
+                        self.push_log(format!(
+                            "Sent sleep (0x06 0x00) to {count} controller(s) before stopping."
+                        ));
+                        let deadline = Instant::now() + Duration::from_millis(450);
+                        while Instant::now() < deadline {
+                            if session.host.step(&mut *session.transport, 20).is_err() {
+                                break;
+                            }
+                            let mut disconnected_any = false;
+                            let events: Vec<_> = session.host.drain_events().collect();
+                            for ev in events {
+                                if let DirectHciEvent::ControllerDisconnected { addr, .. } = ev {
+                                    session.live.remove(&addr);
+                                    disconnected_any = true;
+                                }
+                            }
+                            if disconnected_any && session.live.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.push_log(format!("Sleep before stop failed: {error}"));
+                    }
+                }
+            }
+            self.push_log(format!("Stopped Direct HCI on {}.", session.adapter.label));
+            self.notice = Some("Direct HCI stopped.".into());
+        }
+        self.virtual_pads.sync(false, &self.settings, &[]);
+    }
+
+    fn sync_virtual_pads(&mut self) {
+        let controllers: Vec<ControllerInput> = self
+            .active
+            .as_ref()
+            .map(|session| session.live.values().cloned().collect())
+            .unwrap_or_default();
+        let enable = self.active.is_some() && self.settings.virtual_gamepad;
+        self.virtual_pads.sync(enable, &self.settings, &controllers);
+    }
+
+    fn handle_command(&mut self, cmd: DirectHciCommand) {
+        match cmd {
+            DirectHciCommand::RefreshAdapters => {
+                self.error = None;
+                self.refresh_adapters();
+            }
+            DirectHciCommand::SetAutoRun {
+                enabled,
+                adapter_id,
+                sleep_on_stop,
+            } => {
+                self.auto_run = enabled;
+                self.preferred_adapter_id = adapter_id;
+                if enabled {
+                    self.next_auto_probe = Instant::now();
+                    self.try_auto_start();
+                } else {
+                    self.stop_session(sleep_on_stop);
+                }
+            }
+            DirectHciCommand::Start {
+                adapter_id,
+                pairing_mode,
+            } => {
+                self.start_session(adapter_id, pairing_mode);
+            }
+            DirectHciCommand::Stop { sleep_controllers } => {
+                self.auto_run = false;
+                self.stop_session(sleep_controllers);
+            }
+            DirectHciCommand::SetPairingMode(enabled) => {
+                if let Some(session) = self.active.as_mut() {
+                    match session
+                        .host
+                        .set_pairing_mode(&mut *session.transport, enabled)
+                    {
+                        Ok(()) => {
+                            session.pairing_mode = enabled;
+                            if !enabled {
+                                session.pairing_deadline = None;
+                            }
+                            self.notice = Some(if enabled {
+                                "Pairing mode on: hold SYNC on a Joy-Con to pair.".into()
+                            } else {
+                                "Passive wake mode: press any button on a paired Joy-Con.".into()
+                            });
+                        }
+                        Err(error) => {
+                            self.error = Some(format!("Couldn't change pairing mode: {error}"));
+                        }
+                    }
+                }
+            }
+            DirectHciCommand::BeginPairingWindow { duration_secs } => {
+                if self.active.is_none() && self.auto_run {
+                    self.try_auto_start();
+                }
+                if let Some(session) = self.active.as_mut() {
+                    match session.host.set_pairing_mode(&mut *session.transport, true) {
+                        Ok(()) => {
+                            session.pairing_mode = true;
+                            session.pairing_deadline =
+                                Some(Instant::now() + Duration::from_secs(duration_secs.max(10)));
+                            self.notice = Some(
+                                "Hold the small SYNC button on your Joy-Con's rail until the lights cycle."
+                                    .into(),
+                            );
+                        }
+                        Err(error) => {
+                            self.error = Some(format!("Couldn't start pairing: {error}"));
+                        }
+                    }
+                }
+            }
+            DirectHciCommand::CancelPairingWindow => {
+                if let Some(session) = self.active.as_mut() {
+                    session.pairing_deadline = None;
+                    if session.pairing_mode {
+                        match session
+                            .host
+                            .set_pairing_mode(&mut *session.transport, false)
+                        {
+                            Ok(()) => {
+                                session.pairing_mode = false;
+                                self.notice = Some(
+                                    "Ready — press any normal button on a paired Joy-Con to wake."
+                                        .into(),
+                                );
+                            }
+                            Err(error) => {
+                                self.error = Some(format!("Couldn't stop pairing: {error}"));
+                            }
+                        }
+                    }
+                }
+            }
+            DirectHciCommand::SleepAll => {
+                if let Some(session) = self.active.as_mut() {
+                    match session.host.sleep_all(&mut *session.transport) {
+                        Ok(0) => {
+                            self.notice = Some("No connected Joy-Cons to put to sleep.".into());
+                        }
+                        Ok(count) => {
+                            self.notice = Some(format!(
+                                "Sent sleep (0x06 0x00) to {count} controller(s). Press any button to wake."
+                            ));
+                        }
+                        Err(error) => {
+                            self.error = Some(format!("Couldn't sleep controllers: {error}"));
+                        }
+                    }
+                }
+            }
+            DirectHciCommand::ForgetController(addr) => {
+                if let Some(session) = self.active.as_mut() {
+                    match session.host.forget_controller(addr) {
+                        Ok(true) => {
+                            session.reconnect_ms.remove(&addr);
+                            self.notice = Some(format!("Forgot stored link key for {addr}."));
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            self.error = Some(format!("Couldn't forget {addr}: {error}"));
+                        }
+                    }
+                }
+            }
+            DirectHciCommand::SetInputSettings(settings) => {
+                self.settings = settings;
+                if let Some(session) = self.active.as_mut() {
+                    let _ = session
+                        .host
+                        .set_merge_joycons(&mut *session.transport, settings.merge_joycons);
+                }
+                self.sync_virtual_pads();
+            }
+            DirectHciCommand::BindWinUsb { instance_id } => {
+                self.run_windows_driver_op(true, &instance_id);
+            }
+            DirectHciCommand::RestoreWindowsBluetooth { instance_id } => {
+                self.run_windows_driver_op(false, &instance_id);
+            }
+            DirectHciCommand::DismissError => {
+                self.error = None;
+            }
+        }
+    }
+
+    fn run_windows_driver_op(&mut self, bind_winusb: bool, instance_id: &str) {
+        self.stop_session(true);
+        self.error = None;
+        #[cfg(windows)]
+        {
+            use super::driver_winusb::{DriverOp, run_driver_op};
+            let op = if bind_winusb {
+                DriverOp::BindWinUsb
+            } else {
+                DriverOp::RestoreWindowsBluetooth
+            };
+            self.push_log(if bind_winusb {
+                format!("Binding {instance_id} to inbox WinUSB.sys...")
+            } else {
+                format!("Restoring Windows Bluetooth driver on {instance_id}...")
+            });
+            match run_driver_op(op, instance_id) {
+                Ok(result) => {
+                    self.push_log(result.message.clone());
+                    self.notice = Some(result.message);
+                    // Wait briefly for Windows PnP to finish cycling the USB interface.
+                    std::thread::sleep(Duration::from_millis(600));
+                    self.refresh_adapters();
+                    if bind_winusb && self.auto_run {
+                        self.next_auto_probe = Instant::now();
+                        self.try_auto_start();
+                    }
+                }
+                Err(error) => {
+                    self.push_log(format!("Driver switch failed: {error}"));
+                    self.error = Some(error);
+                    self.refresh_adapters();
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (bind_winusb, instance_id);
+            self.error = Some("WinUSB driver binding is Windows-only.".into());
+        }
+    }
+
+    fn try_auto_start(&mut self) -> bool {
+        if !self.auto_run || self.active.is_some() || self.driver_busy {
+            return false;
+        }
+        if Instant::now() < self.next_auto_probe {
+            return false;
+        }
+        self.refresh_adapters();
+        let ready_id = if let Some(pref) = &self.preferred_adapter_id {
+            self.adapters
+                .iter()
+                .find(|a| a.direct_ready && &a.id == pref)
+                .or_else(|| self.adapters.iter().find(|a| a.direct_ready))
+                .map(|a| a.id.clone())
+        } else {
+            self.adapters
+                .iter()
+                .find(|a| a.direct_ready)
+                .map(|a| a.id.clone())
+        };
+        let Some(adapter_id) = ready_id else {
+            self.next_auto_probe = Instant::now() + Duration::from_secs(2);
+            return false;
+        };
+        self.start_session(Some(adapter_id), false);
+        if self.active.is_none() {
+            // Back off after a failed open/firmware init so we don't spin tightly.
+            self.next_auto_probe = Instant::now() + Duration::from_secs(5);
+        }
+        true
+    }
+
+    fn step_active(&mut self) -> bool {
+        let Some(session) = self.active.as_mut() else {
+            return false;
+        };
+
+        // Auto-close bounded "+ Pair Joy-Con" window when timer expires.
+        let mut timer_changed = false;
+        if let Some(deadline) = session.pairing_deadline
+            && Instant::now() >= deadline
+        {
+            session.pairing_deadline = None;
+            if session.pairing_mode {
+                let _ = session
+                    .host
+                    .set_pairing_mode(&mut *session.transport, false);
+                session.pairing_mode = false;
+                self.notice = Some(
+                    "Pairing window ended. Press any normal button on a paired Joy-Con to wake."
+                        .into(),
+                );
+                timer_changed = true;
+            }
+        }
+
+        if let Err(error) = session.host.step(&mut *session.transport, 10) {
+            let label = session.adapter.label.clone();
+            self.stop_session(false);
+            if self.auto_run {
+                self.next_auto_probe = Instant::now() + Duration::from_secs(3);
+                self.notice = Some(format!(
+                    "Adapter {label} disconnected — waiting to reconnect automatically..."
+                ));
+            }
+            self.error = Some(format!("Direct HCI transport error on {label}: {error}"));
+            return true;
+        }
+
+        let events: Vec<DirectHciEvent> = session.host.drain_events().collect();
+        if events.is_empty() {
+            return timer_changed;
+        }
+
+        let mut logs_to_push = Vec::new();
+        let mut new_notice = None;
+        let mut pads_dirty = false;
+
+        for event in events {
+            match event {
+                DirectHciEvent::AdapterReady { local_addr } => {
+                    let stored = session.host.store().len();
+                    logs_to_push.push(format!(
+                        "Adapter ready on {local_addr} ({stored} stored pairing(s))."
+                    ));
+                    new_notice = Some(if session.pairing_mode {
+                        format!(
+                            "Direct HCI ready on {local_addr} — pairing mode on (hold SYNC)."
+                        )
+                    } else {
+                        format!(
+                            "Direct HCI ready on {local_addr} — press any button on a paired Joy-Con."
+                        )
+                    });
+                }
+                DirectHciEvent::ControllerConnected {
+                    addr,
+                    kind,
+                    reconnect_ms,
+                } => {
+                    if let Some(ms) = reconnect_ms {
+                        session.reconnect_ms.insert(addr, ms);
+                    }
+                    session
+                        .live
+                        .entry(addr)
+                        .and_modify(|ctrl| ctrl.kind = kind)
+                        .or_insert_with(|| ControllerInput {
+                            key: format!("direct-hci:{addr}"),
+                            kind,
+                            link: Link::Bluetooth,
+                            battery: 0,
+                            charging: false,
+                            buttons: Buttons::default(),
+                            left_stick: Stick::default(),
+                            right_stick: Stick::default(),
+                            imu: None,
+                        });
+                    match reconnect_ms {
+                        Some(ms) => {
+                            logs_to_push.push(format!(
+                                "{} ({addr}) woke in {ms} ms.",
+                                kind.label()
+                            ));
+                            new_notice = Some(format!("{} woke in {ms} ms.", kind.label()));
+                        }
+                        None => {
+                            logs_to_push.push(format!("{} ({addr}) connected.", kind.label()));
+                        }
+                    }
+                    pads_dirty = true;
+                }
+                DirectHciEvent::ControllerIdentified { addr, kind } => {
+                    if let Some(ctrl) = session.live.get_mut(&addr) {
+                        ctrl.kind = kind;
+                        pads_dirty = true;
+                    }
+                }
+                DirectHciEvent::ControllerDisconnected { addr, reason } => {
+                    session.live.remove(&addr);
+                    logs_to_push.push(format!(
+                        "Controller {addr} disconnected (reason 0x{reason:02X})."
+                    ));
+                    pads_dirty = true;
+                }
+                DirectHciEvent::InputReport { addr, kind, report } => {
+                    let entry = session
+                        .live
+                        .entry(addr)
+                        .or_insert_with(|| ControllerInput {
+                            key: format!("direct-hci:{addr}"),
+                            kind,
+                            link: Link::Bluetooth,
+                            battery: 0,
+                            charging: false,
+                            buttons: Buttons::default(),
+                            left_stick: Stick::default(),
+                            right_stick: Stick::default(),
+                            imu: None,
+                        });
+                    entry.kind = kind;
+                    apply_parsed_report(entry, report);
+                    pads_dirty = true;
+                }
+                DirectHciEvent::PairingStored { addr, kind } => {
+                    let label = kind.map_or("Controller", ControllerKind::label);
+                    logs_to_push.push(format!(
+                        "Stored link key for {label} ({addr}) in encrypted store."
+                    ));
+                    new_notice = Some(format!(
+                        "Paired {label}! Hold SYNC on another controller or click Done pairing."
+                    ));
+                }
+                DirectHciEvent::Log(line) => {
+                    logs_to_push.push(line);
+                }
+            }
+        }
+
+        if let Some(notice) = new_notice {
+            self.notice = Some(notice);
+        }
+        for line in logs_to_push {
+            self.push_log(line);
+        }
+        if pads_dirty {
+            self.sync_virtual_pads();
+        }
+        true
+    }
+
+    fn build_snapshot(&self) -> DirectHciSnapshot {
+        let mut snap = DirectHciSnapshot::initial(self.settings);
+        snap.auto_run = self.auto_run;
+        snap.driver_busy = self.driver_busy;
+        snap.adapters = self.adapters.clone();
+        snap.driver_available = self.virtual_pads.driver_available();
+        snap.outputs = self.virtual_pads.outputs();
+        snap.logs = self.logs.iter().cloned().collect();
+        snap.error = self.error.clone().or_else(|| {
+            if self.active.is_some() && self.settings.virtual_gamepad {
+                self.virtual_pads.error()
+            } else {
+                None
+            }
+        });
+        snap.notice = self.notice.clone();
+
+        if let Some(session) = &self.active {
+            snap.running = true;
+            snap.ready = session.host.is_ready();
+            snap.pairing_mode = session.pairing_mode;
+            snap.pairing_seconds_left = session.pairing_deadline.map(|deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs() as u32
+            });
+            snap.selected_adapter = Some(session.adapter.clone());
+            snap.local_addr = session.host.local_addr();
+            snap.firmware_status = Some(session.firmware_status.clone());
+            snap.controllers = session.live.values().cloned().collect();
+            for (addr, ms) in &session.reconnect_ms {
+                snap.reconnect_ms_by_key
+                    .insert(format!("direct-hci:{addr}"), *ms);
+            }
+            snap.paired_controllers = session
+                .host
+                .store()
+                .all()
+                .map(|entry| PairedSummary {
+                    addr: entry.addr,
+                    kind: entry.kind,
+                    connected: session.live.contains_key(&entry.addr),
+                    last_reconnect_ms: session.reconnect_ms.get(&entry.addr).copied(),
+                })
+                .collect();
+        }
+
+        snap
+    }
+}
+
+fn run_worker(
+    shared: Arc<Mutex<DirectHciSnapshot>>,
+    command_rx: Receiver<DirectHciCommand>,
+    initial_settings: InputSettings,
+) {
+    let mut state = WorkerState::new(initial_settings);
+    publish(&shared, state.build_snapshot());
+
+    let mut last_publish = Instant::now();
+    loop {
+        if state.active.is_some() {
+            let mut changed = false;
+            loop {
+                match command_rx.try_recv() {
+                    Ok(cmd) => {
+                        dispatch_cmd(&shared, &mut state, cmd);
+                        changed = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        state.stop_session(false);
+                        return;
+                    }
+                }
+            }
+            if state.step_active() {
+                changed = true;
+            }
+            if !changed
+                && state
+                    .active
+                    .as_ref()
+                    .is_some_and(|s| s.pairing_deadline.is_some())
+                && last_publish.elapsed() >= Duration::from_millis(500)
+            {
+                changed = true;
+            }
+            if changed && last_publish.elapsed() >= Duration::from_millis(16) {
+                publish(&shared, state.build_snapshot());
+                last_publish = Instant::now();
+            } else if changed && state.active.is_none() {
+                publish(&shared, state.build_snapshot());
+                last_publish = Instant::now();
+            }
+        } else {
+            match command_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(cmd) => {
+                    dispatch_cmd(&shared, &mut state, cmd);
+                    publish(&shared, state.build_snapshot());
+                    last_publish = Instant::now();
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if state.try_auto_start() {
+                        publish(&shared, state.build_snapshot());
+                        last_publish = Instant::now();
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+}
+
+fn dispatch_cmd(
+    shared: &Arc<Mutex<DirectHciSnapshot>>,
+    state: &mut WorkerState,
+    cmd: DirectHciCommand,
+) {
+    let is_driver_op = matches!(
+        cmd,
+        DirectHciCommand::BindWinUsb { .. } | DirectHciCommand::RestoreWindowsBluetooth { .. }
+    );
+    if is_driver_op {
+        state.driver_busy = true;
+        state.notice = Some("Switching USB driver (approve UAC if prompted)...".into());
+        publish(shared, state.build_snapshot());
+    }
+    state.handle_command(cmd);
+    if is_driver_op {
+        state.driver_busy = false;
+    }
+}
+
+fn publish(shared: &Arc<Mutex<DirectHciSnapshot>>, snapshot: DirectHciSnapshot) {
+    if let Ok(mut guard) = shared.lock() {
+        *guard = snapshot;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_snapshot_reflects_platform_and_settings() {
+        let settings = InputSettings {
+            monitoring: true,
+            virtual_gamepad: true,
+            merge_joycons: false,
+            swap_ab_xy: true,
+        };
+        let snap = DirectHciSnapshot::initial(settings);
+        assert_eq!(snap.supported, cfg!(any(windows, target_os = "linux")));
+        assert!(!snap.running);
+        assert!(!snap.ready);
+        assert!(snap.virtual_gamepad);
+        assert!(!snap.merge_joycons);
+        assert!(snap.swap_ab_xy);
+        assert!(snap.controllers.is_empty());
+    }
+}

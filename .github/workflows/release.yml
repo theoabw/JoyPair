@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Locate Windows SDK fxc.exe for GPUI release shaders
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $fxc) {
+            throw "fxc.exe not found in Windows Kits"
+          }
+          Write-Host "Using fxc.exe: $($fxc.FullName)"
+          $fxc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Run test suite
+        run: cargo test --locked
+
+      - name: Build release binaries
+        run: cargo build --locked --release --bins
+
+      - name: Package release archive and SHA256 checksums
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $stage = "dist/JoyPair-$tag-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/joypair.exe" "$stage/"
+          Copy-Item "target/release/joypair-cli.exe" "$stage/"
+          Copy-Item "README.md" "$stage/"
+          Copy-Item "LICENSE" "$stage/"
+          Copy-Item "NOTICE" "$stage/"
+
+          $zip = "dist/JoyPair-$tag-windows-x64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+
+          $hashes = @(
+            Get-FileHash $zip -Algorithm SHA256
+            Get-FileHash "target/release/joypair.exe" -Algorithm SHA256
+            Get-FileHash "target/release/joypair-cli.exe" -Algorithm SHA256
+          ) | ForEach-Object {
+            "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))"
+          }
+          $hashes | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/JoyPair-${{ github.ref_name }}-windows-x64.zip
+            dist/SHA256SUMS.txt

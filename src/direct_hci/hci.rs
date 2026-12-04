@@ -1,0 +1,1558 @@
+//! Pure-Rust, OS-independent Bluetooth Classic HCI + SSP + L2CAP + Joy-Con
+//! HID host state machine.
+//!
+//! Encodes the hardware-verified reconnection recipe for Nintendo Joy-Cons:
+//! - Accept incoming connections with `role = 0x01` (Remain Slave — no forced
+//!   baseband Role Switch).
+//! - Default & per-connection Link Policy `0x0000` (no Sniff, no Role Switch).
+//! - Passive Interlaced Page Scan `(0x0080, 0x0024)` (spec-compliant
+//!   `window <= interval / 2`) with Inquiry Scan disabled when not pairing.
+//! - Wait for Joy-Con's incoming `PSM 0x0013` (HID Interrupt) after `PSM 0x0011`
+//!   (HID Control) finishes configuring.
+//! - Full 49-byte `OUTPUT 0x01` setup including `0x08 0x00` (Fast Connect / SLEEP).
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::{Duration, Instant},
+};
+
+use super::{
+    BdAddr, DirectHciEvent, HciInbound, HciTransport, LinkKey,
+    l2cap::{
+        self, AclReassembler, CID_SIGNALING, DEFAULT_LOCAL_MTU, JoyConHidPacket, PSM_HID_CONTROL,
+        PSM_HID_INTERRUPT, SIG_CONF_REQ, SIG_CONF_RSP, SIG_CONN_REQ, SIG_CONN_RSP, SIG_DISCONN_REQ,
+        SIG_DISCONN_RSP, SIG_INFO_REQ,
+    },
+    store::KeyStore,
+};
+use crate::input::ControllerKind;
+
+// HCI Command Opcodes
+pub const OPCODE_INQUIRY: u16 = 0x0401;
+pub const OPCODE_INQUIRY_CANCEL: u16 = 0x0402;
+pub const OPCODE_CREATE_CONNECTION: u16 = 0x0405;
+pub const OPCODE_DISCONNECT: u16 = 0x0406;
+pub const OPCODE_ACCEPT_CONNECTION_REQUEST: u16 = 0x0409;
+pub const OPCODE_REJECT_CONNECTION_REQUEST: u16 = 0x040A;
+pub const OPCODE_LINK_KEY_REQUEST_REPLY: u16 = 0x040B;
+pub const OPCODE_LINK_KEY_REQUEST_NEG_REPLY: u16 = 0x040C;
+pub const OPCODE_AUTHENTICATION_REQUESTED: u16 = 0x0411;
+pub const OPCODE_SET_CONNECTION_ENCRYPTION: u16 = 0x0413;
+pub const OPCODE_IO_CAPABILITY_REQUEST_REPLY: u16 = 0x042B;
+pub const OPCODE_USER_CONFIRMATION_REQUEST_REPLY: u16 = 0x042C;
+
+pub const OPCODE_WRITE_LINK_POLICY_SETTINGS: u16 = 0x080D;
+pub const OPCODE_WRITE_DEFAULT_LINK_POLICY_SETTINGS: u16 = 0x080F;
+
+pub const OPCODE_SET_EVENT_MASK: u16 = 0x0C01;
+pub const OPCODE_RESET: u16 = 0x0C03;
+pub const OPCODE_WRITE_SCAN_ENABLE: u16 = 0x0C1A;
+pub const OPCODE_WRITE_PAGE_SCAN_ACTIVITY: u16 = 0x0C1C;
+pub const OPCODE_WRITE_PAGE_SCAN_TYPE: u16 = 0x0C47;
+pub const OPCODE_WRITE_SIMPLE_PAIRING_MODE: u16 = 0x0C56;
+
+pub const OPCODE_READ_LOCAL_VERSION_INFO: u16 = 0x1001;
+pub const OPCODE_READ_BD_ADDR: u16 = 0x1009;
+
+// HCI Event Codes
+pub const EVT_INQUIRY_COMPLETE: u8 = 0x01;
+pub const EVT_INQUIRY_RESULT: u8 = 0x02;
+pub const EVT_CONNECTION_COMPLETE: u8 = 0x03;
+pub const EVT_CONNECTION_REQUEST: u8 = 0x04;
+pub const EVT_DISCONNECTION_COMPLETE: u8 = 0x05;
+pub const EVT_AUTHENTICATION_COMPLETE: u8 = 0x06;
+pub const EVT_ENCRYPTION_CHANGE: u8 = 0x08;
+pub const EVT_COMMAND_COMPLETE: u8 = 0x0E;
+pub const EVT_COMMAND_STATUS: u8 = 0x0F;
+pub const EVT_LINK_KEY_REQUEST: u8 = 0x17;
+pub const EVT_LINK_KEY_NOTIFICATION: u8 = 0x18;
+pub const EVT_INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
+pub const EVT_EXTENDED_INQUIRY_RESULT: u8 = 0x2F;
+pub const EVT_IO_CAPABILITY_REQUEST: u8 = 0x31;
+pub const EVT_USER_CONFIRMATION_REQUEST: u8 = 0x33;
+
+/// Match Joy-Con / Pro Controller Class of Device: Major=Peripheral (5),
+/// Minor=Gamepad (8), ignoring service bits (`0x000508`, `0x002508`).
+pub fn is_gamepad_cod(cod: u32) -> bool {
+    (cod & 0x001F3C) == 0x000508
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct L2capChannel {
+    local_cid: u16,
+    remote_cid: u16,
+    local_conf_done: bool,
+    remote_conf_done: bool,
+}
+
+impl L2capChannel {
+    fn is_open(&self) -> bool {
+        self.local_cid != 0
+            && self.remote_cid != 0
+            && self.local_conf_done
+            && self.remote_conf_done
+    }
+}
+
+#[derive(Debug)]
+struct Connection {
+    handle: u16,
+    addr: BdAddr,
+    outgoing: bool,
+    encrypted: bool,
+    kind: ControllerKind,
+    kind_confirmed: bool,
+    control: L2capChannel,
+    interrupt: L2capChannel,
+    ctrl_opened_at: Option<Instant>,
+    stall_disconnect_sent: bool,
+    hid_ready: bool,
+    reassembler: AclReassembler,
+    packet_num: u8,
+    setup_queue: VecDeque<(u8, Vec<u8>)>,
+    /// Currently in-flight setup subcommand: `(subcmd, args, sent_at, attempts)`.
+    inflight_subcmd: Option<(u8, Vec<u8>, Instant, u8)>,
+    last_ack_at: Option<Instant>,
+    wake_started: Option<Instant>,
+    player_led: u8,
+}
+
+impl Connection {
+    fn new(
+        handle: u16,
+        addr: BdAddr,
+        outgoing: bool,
+        known_kind: Option<ControllerKind>,
+        wake_started: Option<Instant>,
+        player_led: u8,
+    ) -> Self {
+        Self {
+            handle,
+            addr,
+            outgoing,
+            encrypted: false,
+            kind: known_kind.unwrap_or(ControllerKind::JoyConLeft),
+            kind_confirmed: known_kind.is_some(),
+            control: L2capChannel::default(),
+            interrupt: L2capChannel::default(),
+            ctrl_opened_at: None,
+            stall_disconnect_sent: false,
+            hid_ready: false,
+            reassembler: AclReassembler::default(),
+            packet_num: 0,
+            setup_queue: VecDeque::new(),
+            inflight_subcmd: None,
+            last_ack_at: None,
+            wake_started,
+            player_led,
+        }
+    }
+
+    fn has_pending_setup(&self) -> bool {
+        self.hid_ready && (!self.setup_queue.is_empty() || self.inflight_subcmd.is_some())
+    }
+
+    fn enqueue_joycon_setup(&mut self) {
+        self.setup_queue.clear();
+        self.inflight_subcmd = None;
+        self.last_ack_at = None;
+        // 1. Request device info (0x02) to confirm Left/Right/Pro for any MAC.
+        self.setup_queue.push_back((0x02, Vec::new()));
+        // 2. Standard 60Hz full input report mode (0x03 0x30).
+        self.setup_queue.push_back((0x03, vec![0x30]));
+        // 3. Enable IMU (0x40 0x01).
+        self.setup_queue.push_back((0x40, vec![0x01]));
+        // 4. Enable vibration (0x48 0x01).
+        self.setup_queue.push_back((0x48, vec![0x01]));
+        // 5. Player LEDs (0x30 <mask>).
+        self.setup_queue.push_back((0x30, vec![self.player_led]));
+        // 6. Enable Triggered Broadcom Fast Connect & SLEEP (0x08 0x00).
+        self.setup_queue.push_back((0x08, vec![0x00]));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitPhase {
+    Reset,
+    SetEventMask,
+    ReadBdAddr,
+    WriteSsp,
+    WriteDefaultLinkPolicy,
+    WritePageScanType,
+    WritePageScanActivity,
+    WriteScanEnable,
+    Ready,
+}
+
+/// Core Bluetooth Classic HCI + L2CAP + Joy-Con host.
+pub struct HciHost {
+    init_phase: InitPhase,
+    local_addr: Option<BdAddr>,
+    store: KeyStore,
+    load_store_from_disk: bool,
+    pairing_enabled: bool,
+    merge_joycons: bool,
+    inquiry_active: bool,
+    connecting_addrs: HashSet<BdAddr>,
+    pending_wake_start: HashMap<BdAddr, Instant>,
+    connections: HashMap<u16, Connection>,
+    /// ACL packets received on Bulk IN before `EVT_CONNECTION_COMPLETE` arrived
+    /// on Interrupt IN (USB endpoint ordering race during simultaneous wakes).
+    early_acl: HashMap<u16, Vec<Vec<u8>>>,
+    next_local_cid: u16,
+    next_sig_ident: u8,
+    events: VecDeque<DirectHciEvent>,
+}
+
+impl HciHost {
+    /// Create a host backed by the persistent per-adapter `KeyStore` on disk.
+    pub fn new(pairing_enabled: bool) -> Self {
+        Self {
+            init_phase: InitPhase::Reset,
+            local_addr: None,
+            store: KeyStore::in_memory(),
+            load_store_from_disk: true,
+            pairing_enabled,
+            merge_joycons: true,
+            inquiry_active: false,
+            connecting_addrs: HashSet::new(),
+            pending_wake_start: HashMap::new(),
+            connections: HashMap::new(),
+            early_acl: HashMap::new(),
+            next_local_cid: 0x0040,
+            next_sig_ident: 1,
+            events: VecDeque::new(),
+        }
+    }
+
+    /// Create a host with a supplied `KeyStore` (for unit tests).
+    pub fn with_store(store: KeyStore, pairing_enabled: bool) -> Self {
+        Self {
+            store,
+            load_store_from_disk: false,
+            ..Self::new(pairing_enabled)
+        }
+    }
+
+    pub fn local_addr(&self) -> Option<BdAddr> {
+        self.local_addr
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.init_phase == InitPhase::Ready
+    }
+
+    /// Configure whether Left + Right Joy-Con pairs share a player slot (P1 = LED 1
+    /// on both halves, matching Nintendo Switch behavior) or get separate player LEDs.
+    /// If controllers are already connected, updates their player LEDs immediately.
+    pub fn set_merge_joycons(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        merge: bool,
+    ) -> Result<(), String> {
+        if self.merge_joycons == merge {
+            return Ok(());
+        }
+        self.merge_joycons = merge;
+        let mut handles: Vec<u16> = self.connections.keys().copied().collect();
+        handles.sort_unstable();
+        for handle in handles {
+            let Some(kind) = self.connections.get(&handle).map(|c| c.kind) else {
+                continue;
+            };
+            let new_led = self.compute_player_led(handle, kind);
+            if let Some(conn) = self.connections.get_mut(&handle)
+                && conn.player_led != new_led
+            {
+                conn.player_led = new_led;
+                if conn.hid_ready {
+                    let mut updated_queued = false;
+                    for (subcmd, args) in &mut conn.setup_queue {
+                        if *subcmd == 0x30 {
+                            *args = vec![new_led];
+                            updated_queued = true;
+                        }
+                    }
+                    if !updated_queued {
+                        conn.setup_queue.push_back((0x30, vec![new_led]));
+                    }
+                }
+            }
+        }
+        self.flush_setup_queues(transport)?;
+        Ok(())
+    }
+
+    /// Compute the Nintendo Switch player LED bitmask (`0x01`=P1, `0x03`=P2,
+    /// `0x07`=P3, `0x0F`=P4) for `handle` given its `kind`.
+    fn compute_player_led(&self, handle: u16, kind: ControllerKind) -> u8 {
+        let slot = if self.merge_joycons {
+            match kind {
+                ControllerKind::JoyConLeft | ControllerKind::JoyConRight => self
+                    .connections
+                    .iter()
+                    .filter(|(h, c)| **h < handle && c.kind == kind)
+                    .count(),
+                ControllerKind::ProController => {
+                    let lefts = self
+                        .connections
+                        .iter()
+                        .filter(|(h, c)| **h < handle && c.kind == ControllerKind::JoyConLeft)
+                        .count();
+                    let rights = self
+                        .connections
+                        .iter()
+                        .filter(|(h, c)| **h < handle && c.kind == ControllerKind::JoyConRight)
+                        .count();
+                    let pros = self
+                        .connections
+                        .iter()
+                        .filter(|(h, c)| **h < handle && c.kind == ControllerKind::ProController)
+                        .count();
+                    lefts.max(rights) + pros
+                }
+            }
+        } else {
+            self.connections.keys().filter(|h| **h < handle).count()
+        };
+        match slot {
+            0 => 0x01, // Player 1 (1 LED)
+            1 => 0x03, // Player 2 (2 LEDs)
+            2 => 0x07, // Player 3 (3 LEDs)
+            _ => 0x0F, // Player 4 (4 LEDs)
+        }
+    }
+
+    pub fn store(&self) -> &KeyStore {
+        &self.store
+    }
+
+    /// Remove a stored controller link key from this adapter's `KeyStore`.
+    pub fn forget_controller(&mut self, addr: BdAddr) -> Result<bool, String> {
+        let removed = self.store.remove(addr)?;
+        if removed {
+            self.events.push_back(DirectHciEvent::Log(format!(
+                "Removed stored Direct HCI link key for {addr}."
+            )));
+        }
+        Ok(removed)
+    }
+
+    pub fn drain_events(&mut self) -> impl Iterator<Item = DirectHciEvent> + '_ {
+        self.events.drain(..)
+    }
+
+    /// Kick off controller initialization (`HCI_Reset` onwards).
+    pub fn start(&mut self, transport: &mut dyn HciTransport) -> Result<(), String> {
+        self.init_phase = InitPhase::Reset;
+        transport.send_cmd(OPCODE_RESET, &[])
+    }
+
+    /// Toggle pairing mode (Periodic Inquiry + Inquiry Scan).
+    pub fn set_pairing_mode(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.pairing_enabled = enabled;
+        if !self.is_ready() {
+            return Ok(());
+        }
+        if enabled {
+            transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x03])?;
+            self.start_inquiry_if_needed(transport)?;
+        } else {
+            self.stop_inquiry_if_active(transport)?;
+            transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x02])?;
+        }
+        Ok(())
+    }
+
+    /// Send Joy-Con sleep (`0x06 0x00`) to all currently connected controllers.
+    pub fn sleep_all(&mut self, transport: &mut dyn HciTransport) -> Result<usize, String> {
+        let handles: Vec<u16> = self
+            .connections
+            .values()
+            .filter(|c| c.hid_ready && c.interrupt.remote_cid != 0)
+            .map(|c| c.handle)
+            .collect();
+        let mut count = 0;
+        for handle in handles {
+            if let Some(conn) = self.connections.get_mut(&handle) {
+                let pkt_num = conn.packet_num;
+                conn.packet_num = (conn.packet_num + 1) & 0x0F;
+                let payload = l2cap::build_joycon_subcommand(pkt_num, 0x06, &[0x00]);
+                let frame = l2cap::wrap_l2cap(conn.interrupt.remote_cid, &payload);
+                transport.send_acl(handle, 0x00, &frame)?;
+                self.events.push_back(DirectHciEvent::Log(format!(
+                    "Sent sleep (0x06 0x00) to {} ({})",
+                    conn.kind.label(),
+                    conn.addr
+                )));
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Poll one packet from the transport and advance timed Joy-Con setup steps.
+    pub fn step(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        timeout_ms: u32,
+    ) -> Result<(), String> {
+        if let Some(packet) = transport.poll_packet(timeout_ms)? {
+            match packet {
+                HciInbound::Event(evt) => self.handle_event(transport, &evt)?,
+                HciInbound::Acl(acl) => self.handle_acl(transport, &acl)?,
+            }
+        }
+        self.flush_setup_queues(transport)?;
+        Ok(())
+    }
+
+    fn alloc_cid(&mut self) -> u16 {
+        let cid = self.next_local_cid;
+        self.next_local_cid = self.next_local_cid.wrapping_add(1);
+        if self.next_local_cid < 0x0040 {
+            self.next_local_cid = 0x0040;
+        }
+        cid
+    }
+
+    fn alloc_ident(&mut self) -> u8 {
+        let id = self.next_sig_ident;
+        self.next_sig_ident = self.next_sig_ident.wrapping_add(1);
+        if self.next_sig_ident == 0 {
+            self.next_sig_ident = 1;
+        }
+        id
+    }
+
+    fn start_inquiry_if_needed(&mut self, transport: &mut dyn HciTransport) -> Result<(), String> {
+        if !self.is_ready()
+            || !self.pairing_enabled
+            || self.inquiry_active
+            || !self.connecting_addrs.is_empty()
+            || self.connections.values().any(|c| c.has_pending_setup())
+        {
+            return Ok(());
+        }
+        // Standard HCI_Inquiry (0x0401) — universally supported across all
+        // Bluetooth Classic controllers (including RTL8851BE, RTL8761B, Intel, CSR).
+        // LAP=0x9E8B33 (GIAC), Inquiry_Length=4 (~5.12s), Num_Responses=0 (unlimited).
+        // Automatically restarted on EVT_INQUIRY_COMPLETE while pairing is active.
+        let params: [u8; 5] = [
+            0x33, 0x8B, 0x9E, // GIAC LAP (LE)
+            4,                // inquiry length (4 * 1.28s = 5.12s)
+            0,                // unlimited responses
+        ];
+        transport.send_cmd(OPCODE_INQUIRY, &params)?;
+        self.inquiry_active = true;
+        self.events
+            .push_back(DirectHciEvent::Log("Inquiry scan started (hold SYNC on Joy-Con to pair).".into()));
+        Ok(())
+    }
+
+    fn stop_inquiry_if_active(&mut self, transport: &mut dyn HciTransport) -> Result<(), String> {
+        if self.inquiry_active {
+            transport.send_cmd(OPCODE_INQUIRY_CANCEL, &[])?;
+            self.inquiry_active = false;
+        }
+        Ok(())
+    }
+
+    fn handle_event(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        evt: &[u8],
+    ) -> Result<(), String> {
+        if evt.len() < 2 {
+            return Ok(());
+        }
+        let code = evt[0];
+        let params = &evt[2..];
+
+        match code {
+            EVT_COMMAND_COMPLETE => self.handle_command_complete(transport, params)?,
+            EVT_COMMAND_STATUS => {
+                if params.len() >= 4 {
+                    let status = params[0];
+                    let opcode = u16::from_le_bytes([params[2], params[3]]);
+                    if status != 0 {
+                        self.events.push_back(DirectHciEvent::Log(format!(
+                            "HCI Command Status error: opcode=0x{opcode:04X} status=0x{status:02X}"
+                        )));
+                        if opcode == OPCODE_CREATE_CONNECTION {
+                            self.connecting_addrs.clear();
+                            self.start_inquiry_if_needed(transport)?;
+                        }
+                    }
+                }
+            }
+            EVT_INQUIRY_RESULT => self.handle_inquiry_result(transport, params, false)?,
+            EVT_INQUIRY_RESULT_WITH_RSSI => self.handle_inquiry_result(transport, params, true)?,
+            EVT_EXTENDED_INQUIRY_RESULT => self.handle_extended_inquiry_result(transport, params)?,
+            EVT_INQUIRY_COMPLETE => {
+                self.inquiry_active = false;
+                self.start_inquiry_if_needed(transport)?;
+            }
+            EVT_CONNECTION_REQUEST => self.handle_connection_request(transport, params)?,
+            EVT_CONNECTION_COMPLETE => self.handle_connection_complete(transport, params)?,
+            EVT_DISCONNECTION_COMPLETE => self.handle_disconnection_complete(transport, params)?,
+            EVT_LINK_KEY_REQUEST => self.handle_link_key_request(transport, params)?,
+            EVT_LINK_KEY_NOTIFICATION => self.handle_link_key_notification(params)?,
+            EVT_IO_CAPABILITY_REQUEST => self.handle_io_cap_request(transport, params)?,
+            EVT_USER_CONFIRMATION_REQUEST => self.handle_user_confirm_request(transport, params)?,
+            EVT_AUTHENTICATION_COMPLETE => self.handle_auth_complete(transport, params)?,
+            EVT_ENCRYPTION_CHANGE => self.handle_encryption_change(transport, params)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_command_complete(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        params: &[u8],
+    ) -> Result<(), String> {
+        if params.len() < 4 {
+            return Ok(());
+        }
+        let opcode = u16::from_le_bytes([params[1], params[2]]);
+        let status = params[3];
+
+        if status != 0 {
+            self.events.push_back(DirectHciEvent::Log(format!(
+                "HCI CmdComplete opcode=0x{opcode:04X} status=0x{status:02X}"
+            )));
+        }
+
+        match (self.init_phase, opcode) {
+            (InitPhase::Reset, OPCODE_RESET) => {
+                // Enable all Classic + SSP + Encryption events (bits 0..61).
+                let mask: [u8; 8] = 0x3FFF_FFFF_FFFF_FFFFu64.to_le_bytes();
+                self.init_phase = InitPhase::SetEventMask;
+                transport.send_cmd(OPCODE_SET_EVENT_MASK, &mask)?;
+            }
+            (InitPhase::SetEventMask, OPCODE_SET_EVENT_MASK) => {
+                self.init_phase = InitPhase::ReadBdAddr;
+                transport.send_cmd(OPCODE_READ_BD_ADDR, &[])?;
+            }
+            (InitPhase::ReadBdAddr, OPCODE_READ_BD_ADDR) if params.len() >= 10 => {
+                let mut le = [0u8; 6];
+                le.copy_from_slice(&params[4..10]);
+                let local = BdAddr::from_le_bytes(le);
+                self.local_addr = Some(local);
+                if self.load_store_from_disk {
+                    match KeyStore::load_for_adapter(local) {
+                        Ok(loaded) => self.store = loaded,
+                        Err(err) => {
+                            self.events.push_back(DirectHciEvent::Log(format!(
+                                "Warning: couldn't load saved link keys ({err}); starting fresh."
+                            )));
+                        }
+                    }
+                }
+                self.init_phase = InitPhase::WriteSsp;
+                transport.send_cmd(OPCODE_WRITE_SIMPLE_PAIRING_MODE, &[0x01])?;
+            }
+            (InitPhase::WriteSsp, OPCODE_WRITE_SIMPLE_PAIRING_MODE) => {
+                // Disable Sniff Mode and Role Switch globally (hardware-verified 0/12 retries).
+                self.init_phase = InitPhase::WriteDefaultLinkPolicy;
+                transport.send_cmd(OPCODE_WRITE_DEFAULT_LINK_POLICY_SETTINGS, &[0x00, 0x00])?;
+            }
+            (InitPhase::WriteDefaultLinkPolicy, OPCODE_WRITE_DEFAULT_LINK_POLICY_SETTINGS) => {
+                // Interlaced Page Scan (0x01).
+                self.init_phase = InitPhase::WritePageScanType;
+                transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_TYPE, &[0x01])?;
+            }
+            (InitPhase::WritePageScanType, OPCODE_WRITE_PAGE_SCAN_TYPE) => {
+                // Spec-compliant interlaced Page Scan: 80ms interval (0x0080), 22.5ms window (0x0024).
+                self.init_phase = InitPhase::WritePageScanActivity;
+                let mut p = [0u8; 4];
+                p[0..2].copy_from_slice(&0x0080u16.to_le_bytes());
+                p[2..4].copy_from_slice(&0x0024u16.to_le_bytes());
+                transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, &p)?;
+            }
+            (InitPhase::WritePageScanActivity, OPCODE_WRITE_PAGE_SCAN_ACTIVITY) => {
+                self.init_phase = InitPhase::WriteScanEnable;
+                let scan_mode = if self.pairing_enabled { 0x03 } else { 0x02 };
+                transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[scan_mode])?;
+            }
+            (InitPhase::WriteScanEnable, OPCODE_WRITE_SCAN_ENABLE) => {
+                self.init_phase = InitPhase::Ready;
+                if let Some(local_addr) = self.local_addr {
+                    self.events.push_back(DirectHciEvent::AdapterReady { local_addr });
+                }
+                self.start_inquiry_if_needed(transport)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_inquiry_result(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        params: &[u8],
+        with_rssi: bool,
+    ) -> Result<(), String> {
+        if !self.pairing_enabled || params.is_empty() {
+            return Ok(());
+        }
+        let count = params[0] as usize;
+        if count == 0 || params.len() < 1 + count * 14 {
+            return Ok(());
+        }
+        // Bluetooth Core Spec Vol 4, Part E, 7.7.2 & 7.7.33:
+        // Both EVT_INQUIRY_RESULT (0x02) and EVT_INQUIRY_RESULT_WITH_RSSI (0x22)
+        // use Struct-of-Arrays layout across `count` responses!
+        //   0x02: BD_ADDR[6*N], PSRM[N], Reserved[2*N], CoD[3*N], ClockOffset[2*N]
+        //   0x22: BD_ADDR[6*N], PSRM[N], Reserved[1*N], CoD[3*N], ClockOffset[2*N], RSSI[N]
+        let bd_base = 1;
+        let psrm_base = bd_base + 6 * count;
+        let cod_base = psrm_base + count + if with_rssi { count } else { 2 * count };
+        let clk_base = cod_base + 3 * count;
+
+        for i in 0..count {
+            let mut le = [0u8; 6];
+            le.copy_from_slice(&params[bd_base + i * 6..bd_base + (i + 1) * 6]);
+            let addr = BdAddr::from_le_bytes(le);
+            let psrm = params[psrm_base + i];
+            let cod = u32::from_le_bytes([
+                params[cod_base + i * 3],
+                params[cod_base + i * 3 + 1],
+                params[cod_base + i * 3 + 2],
+                0,
+            ]);
+            let clock_offset =
+                u16::from_le_bytes([params[clk_base + i * 2], params[clk_base + i * 2 + 1]]);
+            self.maybe_pair_candidate(transport, addr, cod, psrm, clock_offset)?;
+        }
+        Ok(())
+    }
+
+    fn handle_extended_inquiry_result(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        params: &[u8],
+    ) -> Result<(), String> {
+        if !self.pairing_enabled || params.len() < 15 {
+            return Ok(());
+        }
+        let mut le = [0u8; 6];
+        le.copy_from_slice(&params[1..7]);
+        let addr = BdAddr::from_le_bytes(le);
+        let psrm = params[7];
+        let cod = u32::from_le_bytes([params[9], params[10], params[11], 0]);
+        let clock_offset = u16::from_le_bytes([params[12], params[13]]);
+        self.maybe_pair_candidate(transport, addr, cod, psrm, clock_offset)
+    }
+
+    fn maybe_pair_candidate(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        addr: BdAddr,
+        cod: u32,
+        page_scan_rep_mode: u8,
+        clock_offset: u16,
+    ) -> Result<(), String> {
+        if !is_gamepad_cod(cod) {
+            return Ok(());
+        }
+        if !self.connecting_addrs.is_empty()
+            || self.connections.values().any(|c| c.addr == addr)
+        {
+            return Ok(());
+        }
+        self.events.push_back(DirectHciEvent::Log(format!(
+            "Found gamepad {addr} (COD=0x{cod:06X}); initiating pairing connection..."
+        )));
+        self.stop_inquiry_if_active(transport)?;
+        self.connecting_addrs.insert(addr);
+        // HCI_Create_Connection (0x0405):
+        // bd_addr(6), packet_type(2)=0xCC18, psrm(1), reserved(1)=0,
+        // clock_offset(2), allow_role_switch(1)=0x00 (do not switch role)
+        let mut p = [0u8; 13];
+        p[0..6].copy_from_slice(&addr.to_le_bytes());
+        p[6..8].copy_from_slice(&0xCC18u16.to_le_bytes());
+        p[8] = page_scan_rep_mode;
+        p[9] = 0x00;
+        p[10..12].copy_from_slice(&(clock_offset | 0x8000).to_le_bytes());
+        p[12] = 0x00;
+        transport.send_cmd(OPCODE_CREATE_CONNECTION, &p)?;
+        Ok(())
+    }
+
+    fn handle_connection_request(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        params: &[u8],
+    ) -> Result<(), String> {
+        if params.len() < 10 {
+            return Ok(());
+        }
+        let mut le = [0u8; 6];
+        le.copy_from_slice(&params[0..6]);
+        let addr = BdAddr::from_le_bytes(le);
+        let cod = u32::from_le_bytes([params[6], params[7], params[8], 0]);
+        let link_type = params[9];
+
+        let allowed = link_type == 0x01
+            && (self.store.contains(addr) || (self.pairing_enabled && is_gamepad_cod(cod)));
+        if !allowed {
+            let mut reject = [0u8; 7];
+            reject[0..6].copy_from_slice(&addr.to_le_bytes());
+            reject[6] = 0x0F; // Connection Rejected due to Unacceptable BD_ADDR
+            transport.send_cmd(OPCODE_REJECT_CONNECTION_REQUEST, &reject)?;
+            return Ok(());
+        }
+
+        self.pending_wake_start.insert(addr, Instant::now());
+        self.stop_inquiry_if_active(transport)?;
+        // CRITICAL: role = 0x01 (Remain Slave — do NOT force Role Switch on RTL8851BE!).
+        let mut accept = [0u8; 7];
+        accept[0..6].copy_from_slice(&addr.to_le_bytes());
+        accept[6] = 0x01;
+        transport.send_cmd(OPCODE_ACCEPT_CONNECTION_REQUEST, &accept)?;
+        Ok(())
+    }
+
+    fn handle_connection_complete(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        params: &[u8],
+    ) -> Result<(), String> {
+        if params.len() < 11 {
+            return Ok(());
+        }
+        let status = params[0];
+        let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
+        let mut le = [0u8; 6];
+        le.copy_from_slice(&params[3..9]);
+        let addr = BdAddr::from_le_bytes(le);
+        let outgoing = self.connecting_addrs.remove(&addr);
+        let wake_started = self.pending_wake_start.remove(&addr);
+
+        if status != 0 {
+            self.events.push_back(DirectHciEvent::Log(format!(
+                "HCI Connection Complete failed for {addr}: status=0x{status:02X}"
+            )));
+            self.start_inquiry_if_needed(transport)?;
+            return Ok(());
+        }
+
+        let known_kind = self.store.get(addr).and_then(|s| s.kind);
+        let player_led = self.compute_player_led(
+            handle,
+            known_kind.unwrap_or(ControllerKind::JoyConLeft),
+        );
+        let conn = Connection::new(handle, addr, outgoing, known_kind, wake_started, player_led);
+        self.connections.insert(handle, conn);
+
+        // Enforce Link Policy 0x0000 (no Sniff, no Role Switch) on this handle too.
+        let mut lp = [0u8; 4];
+        lp[0..2].copy_from_slice(&handle.to_le_bytes());
+        lp[2..4].copy_from_slice(&0x0000u16.to_le_bytes());
+        transport.send_cmd(OPCODE_WRITE_LINK_POLICY_SETTINGS, &lp)?;
+
+        if outgoing {
+            // Trigger SSP Just Works authentication & link key generation.
+            transport.send_cmd(OPCODE_AUTHENTICATION_REQUESTED, &handle.to_le_bytes())?;
+        }
+
+        // Replay any ACL packets that arrived on Bulk IN before this
+        // `EVT_CONNECTION_COMPLETE` arrived on Interrupt IN.
+        if let Some(queued) = self.early_acl.remove(&handle) {
+            self.events.push_back(DirectHciEvent::Log(format!(
+                "Replayed {} early ACL packet(s) for {addr} (handle 0x{handle:04X}).",
+                queued.len()
+            )));
+            for pkt in queued {
+                self.handle_acl(transport, &pkt)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_disconnection_complete(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        params: &[u8],
+    ) -> Result<(), String> {
+        if params.len() < 4 {
+            return Ok(());
+        }
+        let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
+        let reason = params[3];
+        self.early_acl.remove(&handle);
+        if let Some(conn) = self.connections.remove(&handle) {
+            if !conn.hid_ready {
+                self.events.push_back(DirectHciEvent::Log(format!(
+                    "Controller {} disconnected before HID ready (reason 0x{reason:02X}, enc={}, ctrl={:04X}/{:04X}:{}/{}, intr={:04X}/{:04X}:{}/{}).",
+                    conn.addr,
+                    conn.encrypted,
+                    conn.control.local_cid,
+                    conn.control.remote_cid,
+                    conn.control.local_conf_done,
+                    conn.control.remote_conf_done,
+                    conn.interrupt.local_cid,
+                    conn.interrupt.remote_cid,
+                    conn.interrupt.local_conf_done,
+                    conn.interrupt.remote_conf_done,
+                )));
+            }
+            self.events.push_back(DirectHciEvent::ControllerDisconnected {
+                addr: conn.addr,
+                reason,
+            });
+        }
+        self.start_inquiry_if_needed(transport)?;
+        Ok(())
+    }
+
+    fn handle_link_key_request(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        params: &[u8],
+    ) -> Result<(), String> {
+        if params.len() < 6 {
+            return Ok(());
+        }
+        let mut le = [0u8; 6];
+        le.copy_from_slice(&params[0..6]);
+        let addr = BdAddr::from_le_bytes(le);
+
+        if let Some(stored) = self.store.get(addr) {
+            let mut reply = [0u8; 22];
+            reply[0..6].copy_from_slice(&addr.to_le_bytes());
+            reply[6..22].copy_from_slice(&stored.link_key.0);
+            transport.send_cmd(OPCODE_LINK_KEY_REQUEST_REPLY, &reply)?;
+        } else {
+            transport.send_cmd(OPCODE_LINK_KEY_REQUEST_NEG_REPLY, &addr.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn handle_link_key_notification(&mut self, params: &[u8]) -> Result<(), String> {
+        if params.len() < 23 {
+            return Ok(());
+        }
+        let mut le = [0u8; 6];
+        le.copy_from_slice(&params[0..6]);
+        let addr = BdAddr::from_le_bytes(le);
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&params[6..22]);
+        let key_type = params[22];
+
+        let kind = self
+            .connections
+            .values()
+            .find(|c| c.addr == addr && c.kind_confirmed)
+            .map(|c| c.kind);
+        self.store.upsert(addr, LinkKey(key), key_type, kind)?;
+        self.events
+            .push_back(DirectHciEvent::PairingStored { addr, kind });
+        Ok(())
+    }
+
+    fn handle_io_cap_request(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        params: &[u8],
+    ) -> Result<(), String> {
+        if params.len() < 6 {
+            return Ok(());
+        }
+        let mut le = [0u8; 6];
+        le.copy_from_slice(&params[0..6]);
+        let addr = BdAddr::from_le_bytes(le);
+        // Just Works + General Bonding:
+        // IO Capability = 0x03 (NoInputNoOutput), OOB = 0x00, AuthReq = 0x04 (General Bonding, no MITM)
+        let mut reply = [0u8; 9];
+        reply[0..6].copy_from_slice(&addr.to_le_bytes());
+        reply[6] = 0x03;
+        reply[7] = 0x00;
+        reply[8] = 0x04;
+        transport.send_cmd(OPCODE_IO_CAPABILITY_REQUEST_REPLY, &reply)
+    }
+
+    fn handle_user_confirm_request(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        params: &[u8],
+    ) -> Result<(), String> {
+        if params.len() < 6 {
+            return Ok(());
+        }
+        let mut le = [0u8; 6];
+        le.copy_from_slice(&params[0..6]);
+        let addr = BdAddr::from_le_bytes(le);
+        transport.send_cmd(OPCODE_USER_CONFIRMATION_REQUEST_REPLY, &addr.to_le_bytes())
+    }
+
+    fn handle_auth_complete(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        params: &[u8],
+    ) -> Result<(), String> {
+        if params.len() < 3 {
+            return Ok(());
+        }
+        let status = params[0];
+        let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
+        if status != 0 {
+            self.events.push_back(DirectHciEvent::Log(format!(
+                "HCI Authentication failed on handle 0x{handle:04X}: status=0x{status:02X}"
+            )));
+            return Ok(());
+        }
+        if self.connections.get(&handle).is_some_and(|c| c.outgoing) {
+            let mut p = [0u8; 3];
+            p[0..2].copy_from_slice(&handle.to_le_bytes());
+            p[2] = 0x01; // Encryption ON
+            transport.send_cmd(OPCODE_SET_CONNECTION_ENCRYPTION, &p)?;
+        }
+        Ok(())
+    }
+
+    fn handle_encryption_change(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        params: &[u8],
+    ) -> Result<(), String> {
+        if params.len() < 4 {
+            return Ok(());
+        }
+        let status = params[0];
+        let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
+        let enabled = params[3] != 0;
+        if status != 0 || !enabled {
+            return Ok(());
+        }
+        let should_open_control = if let Some(conn) = self.connections.get_mut(&handle) {
+            let first = !conn.encrypted;
+            conn.encrypted = true;
+            first && conn.outgoing && conn.control.local_cid == 0
+        } else {
+            false
+        };
+        if should_open_control {
+            let scid = self.alloc_cid();
+            let ident = self.alloc_ident();
+            if let Some(conn) = self.connections.get_mut(&handle) {
+                conn.control.local_cid = scid;
+            }
+            let frame = l2cap::build_conn_req(ident, PSM_HID_CONTROL, scid);
+            transport.send_acl(handle, 0x00, &frame)?;
+        }
+        Ok(())
+    }
+
+    fn handle_acl(&mut self, transport: &mut dyn HciTransport, acl: &[u8]) -> Result<(), String> {
+        if acl.len() < 4 {
+            return Ok(());
+        }
+        let hdr = u16::from_le_bytes([acl[0], acl[1]]);
+        let handle = hdr & 0x0FFF;
+        let pb_flag = ((hdr >> 12) & 0x03) as u8;
+        let data_len = u16::from_le_bytes([acl[2], acl[3]]) as usize;
+        if acl.len() < 4 + data_len {
+            return Ok(());
+        }
+        let payload = &acl[4..4 + data_len];
+
+        let pdu = {
+            let Some(conn) = self.connections.get_mut(&handle) else {
+                // USB Bulk IN (ACL) can occasionally beat USB Interrupt IN
+                // (`EVT_CONNECTION_COMPLETE`) by ~1 ms when two Joy-Cons wake
+                // simultaneously. Buffer briefly and replay on Connection Complete.
+                let queue = self.early_acl.entry(handle).or_default();
+                if queue.len() < 16 {
+                    queue.push(acl.to_vec());
+                }
+                return Ok(());
+            };
+            conn.reassembler.push(pb_flag, payload)
+        };
+        let Some((cid, pdu_bytes)) = pdu else {
+            return Ok(());
+        };
+
+        if cid == CID_SIGNALING {
+            self.handle_l2cap_signaling(transport, handle, &pdu_bytes)?;
+        } else {
+            self.handle_l2cap_data(handle, cid, &pdu_bytes)?;
+        }
+        Ok(())
+    }
+
+    fn handle_l2cap_signaling(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        handle: u16,
+        sig: &[u8],
+    ) -> Result<(), String> {
+        let mut off = 0;
+        while off + 4 <= sig.len() {
+            let code = sig[off];
+            let ident = sig[off + 1];
+            let len = u16::from_le_bytes([sig[off + 2], sig[off + 3]]) as usize;
+            if off + 4 + len > sig.len() {
+                break;
+            }
+            let p = &sig[off + 4..off + 4 + len];
+            off += 4 + len;
+
+            match code {
+                SIG_INFO_REQ if p.len() >= 2 => {
+                    let info_type = u16::from_le_bytes([p[0], p[1]]);
+                    let rsp = l2cap::build_info_rsp_not_supported(ident, info_type);
+                    transport.send_acl(handle, 0x00, &rsp)?;
+                }
+                SIG_CONN_REQ if p.len() >= 4 => {
+                    let psm = u16::from_le_bytes([p[0], p[1]]);
+                    let scid = u16::from_le_bytes([p[2], p[3]]);
+                    if psm == PSM_HID_CONTROL || psm == PSM_HID_INTERRUPT {
+                        let dcid = self.alloc_cid();
+                        let conf_ident = self.alloc_ident();
+                        if let Some(conn) = self.connections.get_mut(&handle) {
+                            let ch = if psm == PSM_HID_CONTROL {
+                                &mut conn.control
+                            } else {
+                                &mut conn.interrupt
+                            };
+                            ch.local_cid = dcid;
+                            ch.remote_cid = scid;
+                            ch.local_conf_done = false;
+                            ch.remote_conf_done = false;
+                        }
+                        let rsp = l2cap::build_conn_rsp(ident, dcid, scid, 0x0000, 0x0000);
+                        transport.send_acl(handle, 0x00, &rsp)?;
+                        let conf = l2cap::build_conf_req(conf_ident, scid, DEFAULT_LOCAL_MTU);
+                        transport.send_acl(handle, 0x00, &conf)?;
+                    } else {
+                        // Refuse unsupported PSM (e.g. SDP) cleanly with PSM Not Supported (0x0002).
+                        let rsp = l2cap::build_conn_rsp(ident, 0, scid, 0x0002, 0x0000);
+                        transport.send_acl(handle, 0x00, &rsp)?;
+                    }
+                }
+                SIG_CONN_RSP if p.len() >= 8 => {
+                    let dcid = u16::from_le_bytes([p[0], p[1]]);
+                    let scid = u16::from_le_bytes([p[2], p[3]]);
+                    let result = u16::from_le_bytes([p[4], p[5]]);
+                    if result == 0x0000 {
+                        let conf_ident = self.alloc_ident();
+                        if let Some(conn) = self.connections.get_mut(&handle) {
+                            if conn.control.local_cid == scid {
+                                conn.control.remote_cid = dcid;
+                            } else if conn.interrupt.local_cid == scid {
+                                conn.interrupt.remote_cid = dcid;
+                            }
+                        }
+                        let conf = l2cap::build_conf_req(conf_ident, dcid, DEFAULT_LOCAL_MTU);
+                        transport.send_acl(handle, 0x00, &conf)?;
+                    }
+                }
+                SIG_CONF_REQ if p.len() >= 4 => {
+                    let dcid = u16::from_le_bytes([p[0], p[1]]);
+                    let mtu = l2cap::parse_conf_mtu(&p[4..]);
+                    let remote_cid = if let Some(conn) = self.connections.get_mut(&handle) {
+                        if conn.control.local_cid == dcid {
+                            conn.control.remote_conf_done = true;
+                            Some(conn.control.remote_cid)
+                        } else if conn.interrupt.local_cid == dcid {
+                            conn.interrupt.remote_conf_done = true;
+                            Some(conn.interrupt.remote_cid)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(rcid) = remote_cid {
+                        let rsp = l2cap::build_conf_rsp(ident, rcid, mtu);
+                        transport.send_acl(handle, 0x00, &rsp)?;
+                        self.check_hid_channels_ready(transport, handle)?;
+                    }
+                }
+                SIG_CONF_RSP if p.len() >= 6 => {
+                    let scid = u16::from_le_bytes([p[0], p[1]]);
+                    let result = u16::from_le_bytes([p[4], p[5]]);
+                    if result == 0x0000 {
+                        if let Some(conn) = self.connections.get_mut(&handle) {
+                            if conn.control.local_cid == scid {
+                                conn.control.local_conf_done = true;
+                            } else if conn.interrupt.local_cid == scid {
+                                conn.interrupt.local_conf_done = true;
+                            }
+                        }
+                        self.check_hid_channels_ready(transport, handle)?;
+                    }
+                }
+                SIG_DISCONN_REQ if p.len() >= 4 => {
+                    let dcid = u16::from_le_bytes([p[0], p[1]]);
+                    let scid = u16::from_le_bytes([p[2], p[3]]);
+                    let rsp = l2cap::build_disconn_rsp(ident, dcid, scid);
+                    transport.send_acl(handle, 0x00, &rsp)?;
+                    if let Some(conn) = self.connections.get_mut(&handle) {
+                        if conn.control.local_cid == dcid {
+                            conn.control = L2capChannel::default();
+                        } else if conn.interrupt.local_cid == dcid {
+                            conn.interrupt = L2capChannel::default();
+                        }
+                    }
+                }
+                SIG_DISCONN_RSP => {}
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn check_hid_channels_ready(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        handle: u16,
+    ) -> Result<(), String> {
+        if let Some(conn) = self.connections.get_mut(&handle) {
+            if conn.control.is_open() && conn.ctrl_opened_at.is_none() {
+                conn.ctrl_opened_at = Some(Instant::now());
+            }
+        }
+
+        // For outgoing pairing connections, once HID-Control is open, open HID-Interrupt.
+        let need_outgoing_interrupt = self.connections.get(&handle).is_some_and(|c| {
+            c.outgoing && c.control.is_open() && c.interrupt.local_cid == 0
+        });
+        if need_outgoing_interrupt {
+            let scid = self.alloc_cid();
+            let ident = self.alloc_ident();
+            if let Some(conn) = self.connections.get_mut(&handle) {
+                conn.interrupt.local_cid = scid;
+            }
+            let frame = l2cap::build_conn_req(ident, PSM_HID_INTERRUPT, scid);
+            transport.send_acl(handle, 0x00, &frame)?;
+            return Ok(());
+        }
+
+        // For both incoming and outgoing connections, once BOTH Control & Interrupt
+        // are open, mark HID ready and enqueue the Joy-Con 49-byte setup sequence.
+        let became_ready = if let Some(conn) = self.connections.get_mut(&handle) {
+            if !conn.hid_ready && conn.control.is_open() && conn.interrupt.is_open() {
+                conn.hid_ready = true;
+                conn.enqueue_joycon_setup();
+                let reconnect_ms = conn
+                    .wake_started
+                    .take()
+                    .map(|t| t.elapsed().as_millis().min(u32::MAX as u128) as u32);
+                Some((conn.addr, conn.kind, reconnect_ms))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((addr, kind, reconnect_ms)) = became_ready {
+            self.events.push_back(DirectHciEvent::ControllerConnected {
+                addr,
+                kind,
+                reconnect_ms,
+            });
+            self.start_inquiry_if_needed(transport)?;
+        }
+        Ok(())
+    }
+
+    fn flush_setup_queues(&mut self, transport: &mut dyn HciTransport) -> Result<(), String> {
+        let now = Instant::now();
+
+        // Recovery for incoming Joy-Con wakes where HID-Control (0x0011) opens
+        // cleanly during a dual-controller simultaneous wake, but the Joy-Con's
+        // Broadcom firmware fails to initiate HID-Interrupt (0x0013) within
+        // 500 ms (normal incoming delay is 60-90 ms). Without intervention, the
+        // Joy-Con sits idle for 10 seconds until its own L2CAP RTX timeout drops
+        // the link and re-pages. Proactively disconnecting at 500 ms lets the
+        // Joy-Con re-page immediately (~0.9 s total instead of ~10.5 s).
+        let stalled_handles: Vec<(u16, BdAddr)> = self
+            .connections
+            .values()
+            .filter(|c| {
+                !c.hid_ready
+                    && !c.outgoing
+                    && !c.stall_disconnect_sent
+                    && c.control.is_open()
+                    && c.interrupt.local_cid == 0
+                    && c.ctrl_opened_at
+                        .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(500))
+            })
+            .map(|c| (c.handle, c.addr))
+            .collect();
+        for (handle, addr) in stalled_handles {
+            if let Some(conn) = self.connections.get_mut(&handle) {
+                conn.stall_disconnect_sent = true;
+            }
+            self.events.push_back(DirectHciEvent::Log(format!(
+                "HID-Interrupt stalled >500 ms for {addr} (h=0x{handle:04X}); disconnecting so it re-pages immediately."
+            )));
+            let mut p = [0u8; 3];
+            p[0..2].copy_from_slice(&handle.to_le_bytes());
+            p[2] = 0x13; // Remote User Terminated Connection
+            transport.send_cmd(OPCODE_DISCONNECT, &p)?;
+        }
+
+        let retry_timeout = Duration::from_millis(350);
+        let inter_cmd_gap = Duration::from_millis(25);
+        const MAX_ATTEMPTS: u8 = 4;
+
+        for conn in self.connections.values_mut() {
+            if !conn.hid_ready || conn.interrupt.remote_cid == 0 {
+                continue;
+            }
+            if let Some((subcmd, args, sent_at, attempts)) = conn.inflight_subcmd.as_mut() {
+                if now.duration_since(*sent_at) < retry_timeout {
+                    continue;
+                }
+                if *attempts < MAX_ATTEMPTS {
+                    let pkt_num = conn.packet_num;
+                    conn.packet_num = (conn.packet_num + 1) & 0x0F;
+                    let payload = l2cap::build_joycon_subcommand(pkt_num, *subcmd, args);
+                    let frame = l2cap::wrap_l2cap(conn.interrupt.remote_cid, &payload);
+                    transport.send_acl(conn.handle, 0x00, &frame)?;
+                    *sent_at = now;
+                    *attempts += 1;
+                    continue;
+                } else {
+                    self.events.push_back(DirectHciEvent::Log(format!(
+                        "Setup subcommand 0x{:02X} timed out for {} ({})",
+                        *subcmd,
+                        conn.kind.label(),
+                        conn.addr
+                    )));
+                    conn.inflight_subcmd = None;
+                }
+            }
+
+            if conn.inflight_subcmd.is_none() && !conn.setup_queue.is_empty() {
+                if conn
+                    .last_ack_at
+                    .is_some_and(|ack_at| now.duration_since(ack_at) < inter_cmd_gap)
+                {
+                    continue;
+                }
+                if let Some((subcmd, args)) = conn.setup_queue.pop_front() {
+                    let pkt_num = conn.packet_num;
+                    conn.packet_num = (conn.packet_num + 1) & 0x0F;
+                    let payload = l2cap::build_joycon_subcommand(pkt_num, subcmd, &args);
+                    let frame = l2cap::wrap_l2cap(conn.interrupt.remote_cid, &payload);
+                    transport.send_acl(conn.handle, 0x00, &frame)?;
+                    conn.inflight_subcmd = Some((subcmd, args, now, 1));
+                }
+            }
+        }
+
+        // Once all active controllers have completed their setup queue, resume
+        // Periodic Inquiry if the pairing window is still open.
+        if self.pairing_enabled && !self.inquiry_active {
+            self.start_inquiry_if_needed(transport)?;
+        }
+        Ok(())
+    }
+
+    fn handle_l2cap_data(&mut self, handle: u16, cid: u16, data: &[u8]) -> Result<(), String> {
+        let Some(conn) = self.connections.get_mut(&handle) else {
+            return Ok(());
+        };
+        if cid != conn.interrupt.local_cid {
+            return Ok(());
+        }
+        let Some(parsed) = l2cap::parse_joycon_hid_packet(conn.kind, data) else {
+            return Ok(());
+        };
+        match parsed {
+            JoyConHidPacket::SubcmdReply { ack, subcmd, data } => {
+                if conn
+                    .inflight_subcmd
+                    .as_ref()
+                    .is_some_and(|(inflight_id, ..)| *inflight_id == subcmd)
+                {
+                    conn.inflight_subcmd = None;
+                    conn.last_ack_at = Some(Instant::now());
+                }
+                if subcmd == 0x02
+                    && let Some(detected) = l2cap::kind_from_device_info_reply(&data)
+                {
+                    let addr = conn.addr;
+                    conn.kind = detected;
+                    conn.kind_confirmed = true;
+                    let _ = self.store.set_kind(addr, detected);
+                    let new_led = self.compute_player_led(handle, detected);
+                    if let Some(conn) = self.connections.get_mut(&handle) {
+                        conn.player_led = new_led;
+                        // Update any queued player-LED subcommand (0x30) with the confirmed LED mask.
+                        for (queued_id, queued_args) in &mut conn.setup_queue {
+                            if *queued_id == 0x30 {
+                                *queued_args = vec![new_led];
+                            }
+                        }
+                    }
+                    self.events.push_back(DirectHciEvent::ControllerIdentified {
+                        addr,
+                        kind: detected,
+                    });
+                    self.events.push_back(DirectHciEvent::Log(format!(
+                        "Identified {} at {addr} (ack=0x{ack:02X})",
+                        detected.label()
+                    )));
+                } else if subcmd == 0x30 {
+                    self.events.push_back(DirectHciEvent::Log(format!(
+                        "Player LED set (0x{:02X}, ack=0x{ack:02X}) for {} ({})",
+                        conn.player_led,
+                        conn.kind.label(),
+                        conn.addr
+                    )));
+                } else if subcmd == 0x08 {
+                    self.events.push_back(DirectHciEvent::Log(format!(
+                        "Setup complete (Fast Connect enabled, ack=0x{ack:02X}) for {} ({})",
+                        conn.kind.label(),
+                        conn.addr
+                    )));
+                }
+            }
+            JoyConHidPacket::StandardInput(report) => {
+                self.events.push_back(DirectHciEvent::InputReport {
+                    addr: conn.addr,
+                    kind: conn.kind,
+                    report,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct MockTransport {
+        sent_cmds: Vec<(u16, Vec<u8>)>,
+        sent_acls: Vec<(u16, u8, Vec<u8>)>,
+        inbound: VecDeque<HciInbound>,
+    }
+
+    impl MockTransport {
+        fn push_cmd_complete(&mut self, opcode: u16, extra: &[u8]) {
+            let mut evt = vec![EVT_COMMAND_COMPLETE, (4 + extra.len()) as u8, 1];
+            evt.extend_from_slice(&opcode.to_le_bytes());
+            evt.push(0x00); // status = success
+            evt.extend_from_slice(extra);
+            self.inbound.push_back(HciInbound::Event(evt));
+        }
+
+        fn push_acl_l2cap(&mut self, handle: u16, l2cap_frame: Vec<u8>) {
+            let mut acl = Vec::with_capacity(4 + l2cap_frame.len());
+            let hdr = (handle & 0x0FFF) | (0x02 << 12);
+            acl.extend_from_slice(&hdr.to_le_bytes());
+            acl.extend_from_slice(&(l2cap_frame.len() as u16).to_le_bytes());
+            acl.extend_from_slice(&l2cap_frame);
+            self.inbound.push_back(HciInbound::Acl(acl));
+        }
+    }
+
+    impl HciTransport for MockTransport {
+        fn send_cmd(&mut self, opcode: u16, params: &[u8]) -> Result<(), String> {
+            self.sent_cmds.push((opcode, params.to_vec()));
+            Ok(())
+        }
+        fn send_acl(&mut self, handle: u16, pb_flag: u8, payload: &[u8]) -> Result<(), String> {
+            self.sent_acls.push((handle, pb_flag, payload.to_vec()));
+            Ok(())
+        }
+        fn poll_packet(&mut self, _timeout_ms: u32) -> Result<Option<HciInbound>, String> {
+            Ok(self.inbound.pop_front())
+        }
+    }
+
+    #[test]
+    fn init_sets_slave_safe_link_policy_and_valid_interlaced_page_scan() {
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(KeyStore::in_memory(), false);
+        host.start(&mut t).unwrap();
+
+        let local = BdAddr::parse("02:11:22:33:44:55").unwrap();
+        t.push_cmd_complete(OPCODE_RESET, &[]);
+        t.push_cmd_complete(OPCODE_SET_EVENT_MASK, &[]);
+        t.push_cmd_complete(OPCODE_READ_BD_ADDR, &local.to_le_bytes());
+        t.push_cmd_complete(OPCODE_WRITE_SIMPLE_PAIRING_MODE, &[]);
+        t.push_cmd_complete(OPCODE_WRITE_DEFAULT_LINK_POLICY_SETTINGS, &[]);
+        t.push_cmd_complete(OPCODE_WRITE_PAGE_SCAN_TYPE, &[]);
+        t.push_cmd_complete(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, &[]);
+        t.push_cmd_complete(OPCODE_WRITE_SCAN_ENABLE, &[]);
+
+        for _ in 0..8 {
+            host.step(&mut t, 0).unwrap();
+        }
+        assert!(host.is_ready());
+        assert_eq!(host.local_addr(), Some(local));
+
+        // Verify hardware-proven parameters:
+        assert!(t
+            .sent_cmds
+            .contains(&(OPCODE_WRITE_DEFAULT_LINK_POLICY_SETTINGS, vec![0x00, 0x00])));
+        assert!(t
+            .sent_cmds
+            .contains(&(OPCODE_WRITE_PAGE_SCAN_TYPE, vec![0x01])));
+        assert!(t
+            .sent_cmds
+            .contains(&(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, vec![0x80, 0x00, 0x24, 0x00])));
+        // Passive mode: Page Scan ON (0x02), Inquiry Scan OFF.
+        assert!(t
+            .sent_cmds
+            .contains(&(OPCODE_WRITE_SCAN_ENABLE, vec![0x02])));
+    }
+
+    #[test]
+    fn incoming_joycon_wake_accepts_as_slave_and_completes_hid_channels() {
+        let jc = BdAddr::parse("02:AA:BB:CC:DD:01").unwrap();
+        let mut store = KeyStore::in_memory();
+        store
+            .upsert(jc, LinkKey([0x42; 16]), 0x04, Some(ControllerKind::JoyConLeft))
+            .unwrap();
+
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(store, false);
+        host.init_phase = InitPhase::Ready;
+
+        // 1. Joy-Con pages host -> HCI Connection Request
+        let mut conn_req = vec![EVT_CONNECTION_REQUEST, 10];
+        conn_req.extend_from_slice(&jc.to_le_bytes());
+        conn_req.extend_from_slice(&[0x08, 0x25, 0x00]); // COD 0x002508
+        conn_req.push(0x01); // ACL
+        t.inbound.push_back(HciInbound::Event(conn_req));
+        host.step(&mut t, 0).unwrap();
+
+        // Must reply Accept Connection Request with role = 0x01 (Remain Slave)!
+        let mut expected_accept = jc.to_le_bytes().to_vec();
+        expected_accept.push(0x01);
+        assert_eq!(
+            t.sent_cmds.last(),
+            Some(&(OPCODE_ACCEPT_CONNECTION_REQUEST, expected_accept))
+        );
+
+        // 2. Connection Complete -> Link Policy 0x0000
+        let mut conn_comp = vec![EVT_CONNECTION_COMPLETE, 11, 0x00, 0x01, 0x00];
+        conn_comp.extend_from_slice(&jc.to_le_bytes());
+        conn_comp.extend_from_slice(&[0x01, 0x00]);
+        t.inbound.push_back(HciInbound::Event(conn_comp));
+        host.step(&mut t, 0).unwrap();
+        assert_eq!(
+            t.sent_cmds.last(),
+            Some(&(OPCODE_WRITE_LINK_POLICY_SETTINGS, vec![0x01, 0x00, 0x00, 0x00]))
+        );
+
+        // 3. Link Key Request -> Link Key Reply
+        let mut lk_req = vec![EVT_LINK_KEY_REQUEST, 6];
+        lk_req.extend_from_slice(&jc.to_le_bytes());
+        t.inbound.push_back(HciInbound::Event(lk_req));
+        host.step(&mut t, 0).unwrap();
+        assert_eq!(t.sent_cmds.last().unwrap().0, OPCODE_LINK_KEY_REQUEST_REPLY);
+
+        // 4. Encryption Change -> enabled
+        t.inbound
+            .push_back(HciInbound::Event(vec![EVT_ENCRYPTION_CHANGE, 4, 0, 1, 0, 1]));
+        host.step(&mut t, 0).unwrap();
+
+        // 5. Joy-Con opens HID-Control (0x0011) + configures
+        t.push_acl_l2cap(1, l2cap::build_conn_req(1, PSM_HID_CONTROL, 0x0040));
+        host.step(&mut t, 0).unwrap();
+        let ctrl_local_cid = host.connections.get(&1).unwrap().control.local_cid;
+        t.push_acl_l2cap(1, l2cap::build_conf_req(2, ctrl_local_cid, 800));
+        t.push_acl_l2cap(1, l2cap::build_conf_rsp(1, ctrl_local_cid, Some(800)));
+        host.step(&mut t, 0).unwrap();
+        host.step(&mut t, 0).unwrap();
+
+        // Host must NOT initiate HID-Interrupt on an incoming reconnect!
+        assert_eq!(host.connections.get(&1).unwrap().interrupt.local_cid, 0);
+
+        // 6. Joy-Con opens HID-Interrupt (0x0013) + configures
+        t.push_acl_l2cap(1, l2cap::build_conn_req(3, PSM_HID_INTERRUPT, 0x0041));
+        host.step(&mut t, 0).unwrap();
+        let intr_local_cid = host.connections.get(&1).unwrap().interrupt.local_cid;
+        t.push_acl_l2cap(1, l2cap::build_conf_req(4, intr_local_cid, 800));
+        t.push_acl_l2cap(1, l2cap::build_conf_rsp(2, intr_local_cid, Some(800)));
+        host.step(&mut t, 0).unwrap();
+        host.step(&mut t, 0).unwrap();
+
+        assert!(host.connections.get(&1).unwrap().hid_ready);
+        let connected = host
+            .drain_events()
+            .any(|e| matches!(e, DirectHciEvent::ControllerConnected { addr, .. } if addr == jc));
+        assert!(connected);
+    }
+
+    #[test]
+    fn early_acl_before_connection_complete_is_replayed() {
+        let jc = BdAddr::parse("02:AA:BB:CC:DD:01").unwrap();
+        let mut store = KeyStore::in_memory();
+        store
+            .upsert(jc, LinkKey([0x42; 16]), 0x04, Some(ControllerKind::JoyConLeft))
+            .unwrap();
+
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(store, false);
+        host.init_phase = InitPhase::Ready;
+
+        // L2CAP SIG_CONN_REQ arrives on Bulk IN BEFORE EVT_CONNECTION_COMPLETE on Interrupt IN.
+        t.push_acl_l2cap(2, l2cap::build_conn_req(1, PSM_HID_CONTROL, 0x0040));
+        host.step(&mut t, 0).unwrap();
+        assert!(t.sent_acls.is_empty());
+
+        // Now EVT_CONNECTION_COMPLETE arrives for handle 2 -> must replay the buffered L2CAP req.
+        let mut conn_comp = vec![EVT_CONNECTION_COMPLETE, 11, 0x00, 0x02, 0x00];
+        conn_comp.extend_from_slice(&jc.to_le_bytes());
+        conn_comp.extend_from_slice(&[0x01, 0x00]);
+        t.inbound.push_back(HciInbound::Event(conn_comp));
+        host.step(&mut t, 0).unwrap();
+
+        assert_ne!(host.connections.get(&2).unwrap().control.local_cid, 0);
+        // Should have sent CONN_RSP + CONF_REQ on handle 2.
+        assert_eq!(t.sent_acls.len(), 2);
+        assert_eq!(t.sent_acls[0].0, 2);
+    }
+
+    #[test]
+    fn inquiry_result_parses_struct_of_arrays_for_multiple_devices() {
+        let non_gamepad = BdAddr::parse("11:22:33:44:55:66").unwrap();
+        let joycon = BdAddr::parse("70:F0:88:AA:BB:CC").unwrap();
+
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(KeyStore::in_memory(), true);
+        host.init_phase = InitPhase::Ready;
+
+        // EVT_INQUIRY_RESULT (0x02) with N=2 in Bluetooth Core Spec Struct-of-Arrays layout:
+        // N(1), BD_ADDR[2](12), PSRM[2](2), Reserved[2](4), CoD[2](6), ClockOffset[2](4)
+        let mut evt = vec![EVT_INQUIRY_RESULT, 29, 2];
+        evt.extend_from_slice(&non_gamepad.to_le_bytes());
+        evt.extend_from_slice(&joycon.to_le_bytes());
+        evt.extend_from_slice(&[0x01, 0x01]); // PSRM[2]
+        evt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // Reserved[2]
+        evt.extend_from_slice(&[0x04, 0x04, 0x24]); // CoD[0] = Audio (not gamepad)
+        evt.extend_from_slice(&[0x08, 0x25, 0x00]); // CoD[1] = 0x002508 (Joy-Con gamepad!)
+        evt.extend_from_slice(&[0x00, 0x00, 0x34, 0x12]); // ClockOffset[2]
+
+        t.inbound.push_back(HciInbound::Event(evt));
+        host.step(&mut t, 0).unwrap();
+
+        let create_cmds: Vec<_> = t
+            .sent_cmds
+            .iter()
+            .filter(|(op, _)| *op == OPCODE_CREATE_CONNECTION)
+            .collect();
+        assert_eq!(create_cmds.len(), 1);
+        assert_eq!(&create_cmds[0].1[0..6], &joycon.to_le_bytes());
+    }
+}
