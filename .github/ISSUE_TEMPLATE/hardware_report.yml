@@ -1,0 +1,49 @@
+name: Hardware compatibility report
+description: Report how Instant Wake Mode (Direct HCI) behaves on your Bluetooth adapter
+labels: ["hardware-report"]
+body:
+  - type: input
+    id: adapter
+    attributes:
+      label: Bluetooth adapter (model, chipset if known, VID:PID)
+      placeholder: "e.g. TP-Link UB500 (RTL8761B, 2357:0604) or Intel AX210 (8087:0032)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: form_factor
+    attributes:
+      label: Adapter type
+      options:
+        - Dedicated external USB dongle
+        - Built-in motherboard / laptop adapter
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: What worked?
+      options:
+        - label: In-app WinUSB bind (or Linux HCI_CHANNEL_USER) succeeded
+        - label: Pairing Joy-Con / Pro Controller succeeded
+        - label: Normal-button wake from sleep succeeded
+        - label: Cold boot (after full PC shutdown + power-on) worked
+        - label: Restore Windows BT succeeded
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes and wake times
+      description: Share typical wake times (from the UI or log), firmware messages, or any quirks you hit.

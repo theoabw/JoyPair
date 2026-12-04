@@ -1,0 +1,52 @@
+name: Bug report
+description: Report a bug in JoyPair (GUI, CLI, pairing, Instant Wake, or driver switching)
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: JoyPair mode
+      options:
+        - Instant Wake Mode (Direct HCI / WinUSB)
+        - Standard Windows Bluetooth Mode
+        - CLI (joypair-cli)
+        - Linux (HCI_CHANNEL_USER / preview)
+    validations:
+      required: true
+
+  - type: input
+    id: adapter
+    attributes:
+      label: Bluetooth adapter (name and VID:PID)
+      placeholder: "e.g. ASUS USB-BT500 (0B05:190E) or Realtek RTL8851BE (0BDA:B850)"
+    validations:
+      required: true
+
+  - type: input
+    id: controllers
+    attributes:
+      label: Controller(s)
+      placeholder: "e.g. Official Joy-Con (L) + (R), Pro Controller, third-party"
+
+  - type: input
+    id: version
+    attributes:
+      label: JoyPair and OS version
+      placeholder: "e.g. JoyPair v0.4.0, Windows 11 24H2"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines (optional)
+      description: "Logs live in %LOCALAPPDATA%\\JoyPair\\logs\\. Remove any personal info before posting."
+      render: text
