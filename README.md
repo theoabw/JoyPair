@@ -31,10 +31,23 @@
 > [!NOTE]
 > **Built largely with AI assistance.** Most of the code, reverse engineering, and documentation in this repository was written with AI coding agents, directed, tested on real hardware, and reviewed by a human. Everything is open source under MIT, so feel free to inspect, audit, or build it from source yourself.
 
-Windows has a long-standing Bluetooth quirk where Joy-Cons pair fine once, go to sleep, and then refuse to wake back up on a normal button press on certain adapters (especially Realtek). JoyPair gives you two ways to deal with that:
+Windows has a long-standing Bluetooth quirk where Joy-Cons pair fine once, go to sleep, and then refuse to wake back up on a normal button press on certain adapters (especially Realtek). JoyPair gives you two modes to choose from depending on your hardware and priorities:
 
-1. **Instant Wake Mode (Direct HCI):** Talks directly to a USB Bluetooth adapter over Microsoft's inbox `WinUSB.sys` driver instead of going through Windows `bthport.sys`. Pair each Joy-Con once, and pressing any normal button wakes it in about 350 to 460 ms. No Zadig, no test-signing, no custom kernel drivers, and no bundled proprietary firmware. Works best with a cheap dedicated USB Bluetooth dongle so your PC's built-in Bluetooth stays free for headphones and mice.
-2. **Standard Windows Bluetooth Mode:** Leaves your drivers completely alone. Uses the normal Windows Bluetooth stack, shows separate status for pairing, link state, and HID, and includes opt-in immediate unpairing and auto-pairing if your adapter needs a fresh SYNC every time.
+## Choosing a mode on Windows
+
+### Option 1: Instant Wake Mode (Direct HCI)
+
+Talks directly to a USB Bluetooth adapter over Microsoft's inbox `WinUSB.sys` driver instead of going through Windows `bthport.sys`. No Zadig, no test-signing, no custom kernel drivers, and no bundled proprietary firmware.
+
+- **Best for:** Reliable ~200 to 460 ms normal-button wakes on adapters where Windows drops sleeping Joy-Cons. Works best with a cheap dedicated USB Bluetooth dongle so your PC's built-in Bluetooth stays free for headphones and mice.
+- **Tradeoffs:** Because `WinUSB.sys` bypasses Windows' Bluetooth HID stack, Windows does not create native Nintendo Switch HID devices. Instead, JoyPair exposes your Joy-Cons as a virtual **Xbox 360** (default) or **DualShock 4 with 6-axis gyro** controller through ViGEmBus, plus an optional **Cemuhook DSU** motion server (UDP 26760) for emulators. You get working gyro and standard 2-motor rumble, but not Nintendo's fine frequency-swept HD Rumble waveforms, and games/Steam will show Xbox or PlayStation prompts instead of Joy-Con icons. See [docs/direct-hci-architecture.md](docs/direct-hci-architecture.md) for the full technical reasoning.
+
+### Option 2: Standard Windows Bluetooth Mode
+
+Leaves your drivers completely untouched and uses the normal Windows Bluetooth stack, with separate status for pairing, link state, and HID.
+
+- **Best for:** Keeping true native Nintendo Switch HID devices for Steam Input (Joy-Con icons, Steam's own L/R merging and gyro) and Switch emulators that use raw HD Rumble waveforms.
+- **Tradeoffs:** Whether a sleeping Joy-Con wakes back up on a normal button press depends entirely on your Bluetooth adapter and Windows driver. If your hardware refuses to reconnect, you have to re-pair with the SYNC button each time (JoyPair's opt-in immediate unpairing and auto-pairing streamline that loop, but cannot force Windows to accept a normal-button wake).
 
 ## Quick start (Instant Wake Mode)
 
