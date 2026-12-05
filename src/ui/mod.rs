@@ -7,12 +7,45 @@ mod theme;
 #[cfg(windows)]
 mod tray;
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, Div, FontWeight, IntoElement, Render, Task,
-    Timer, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, rgba, size,
+    AnyElement, App, Application, Bounds, Context, Div, FontWeight, Image, ImageFormat,
+    IntoElement, Render, Task, Timer, Window, WindowBounds, WindowOptions, div, img, prelude::*,
+    px, rgb, rgba, size,
 };
+
+const APP_LOGO_DARK_PNG: &[u8] = include_bytes!("../../resources/joypair.png");
+const APP_LOGO_LIGHT_PNG: &[u8] = include_bytes!("../../resources/joypair-light.png");
+
+fn app_logo_image(is_dark: bool) -> Arc<Image> {
+    static LOGO_DARK: OnceLock<Arc<Image>> = OnceLock::new();
+    static LOGO_LIGHT: OnceLock<Arc<Image>> = OnceLock::new();
+    if is_dark {
+        LOGO_DARK
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    APP_LOGO_DARK_PNG.to_vec(),
+                ))
+            })
+            .clone()
+    } else {
+        LOGO_LIGHT
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    APP_LOGO_LIGHT_PNG.to_vec(),
+                ))
+            })
+            .clone()
+    }
+}
 
 use crate::bluetooth::{
     AdapterState, BluetoothService, Command, Device, Event, HidStatus, Side, Snapshot,
@@ -856,16 +889,10 @@ impl PairingApp {
                     .border_b_1()
                     .border_color(rgb(theme::palette().border))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(36.0))
+                        img(app_logo_image(theme::is_dark()))
+                            .size(px(38.0))
                             .rounded_lg()
-                            .bg(rgb(theme::palette().accent))
-                            .text_color(rgb(theme::palette().white))
-                            .font_weight(FontWeight::BOLD)
-                            .child("JP"),
+                            .flex_shrink_0(),
                     )
                     .child(
                         div()

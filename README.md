@@ -1,6 +1,35 @@
-# JoyPair
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="resources/joypair.png">
+    <source media="(prefers-color-scheme: light)" srcset="resources/joypair-light.png">
+    <img src="resources/joypair.png" width="184" height="184" alt="JoyPair logo">
+  </picture>
+</p>
 
-JoyPair is a small Rust desktop app for pairing and waking Nintendo Switch Joy-Con (L), Joy-Con (R), and Pro Controllers on Windows 11. The UI is built with [GPUI](https://gpui.rs), and there is also a CLI companion (`joypair-cli.exe`) for scripted pairing and debugging.
+<h1 align="center">JoyPair</h1>
+
+<p align="center">
+  Fast normal-button wake and pairing for Nintendo Switch Joy-Cons and Pro Controllers on Windows 11.<br>
+  Built in pure Rust with <a href="https://gpui.rs">GPUI</a> and a Direct HCI Bluetooth Classic engine.
+</p>
+
+<p align="center">
+  <a href="https://github.com/theoabw/JoyPair/releases/latest"><img src="https://img.shields.io/github/v/release/theoabw/JoyPair?style=flat-square&color=5865F2&label=Download" alt="Latest Release"></a>
+  <a href="https://github.com/theoabw/JoyPair/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/theoabw/JoyPair/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/theoabw/JoyPair?style=flat-square" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2011-0078D4?style=flat-square" alt="Windows 11">
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshot-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/media/screenshot-light.png">
+    <img src="docs/media/screenshot-dark.png" width="760" alt="JoyPair Controllers view with two Joy-Cons connected via Instant Wake Mode">
+  </picture>
+</p>
+
+> [!NOTE]
+> **Built largely with AI assistance.** Most of the code, reverse engineering, and documentation in this repository was written with AI coding agents, directed, tested on real hardware, and reviewed by a human. Everything is open source under MIT, so feel free to inspect, audit, or build it from source yourself.
 
 Windows has a long-standing Bluetooth quirk where Joy-Cons pair fine once, go to sleep, and then refuse to wake back up on a normal button press on certain adapters (especially Realtek). JoyPair gives you two ways to deal with that:
 
@@ -9,11 +38,12 @@ Windows has a long-standing Bluetooth quirk where Joy-Cons pair fine once, go to
 
 ## Quick start (Instant Wake Mode)
 
-1. Plug in a dedicated USB Bluetooth dongle if you have one (something like an ASUS USB-BT500, TP-Link UB500, or a CSR8510 dongle). That way your built-in Bluetooth keeps working normally for everything else.
-2. Run `joypair.exe` and pick **Instant Wake Mode** in **Settings** (or use the setup card on the **Controllers** screen).
-3. Click **Set up this dongle...** and approve the UAC prompt. JoyPair binds that dongle to Microsoft's built-in `WinUSB.sys` while leaving the OEM driver in Windows `DriverStore`. You can switch it back anytime with **Restore Windows BT**.
-4. Click **+ Pair Joy-Con**, hold the small **SYNC** button on each rail until the LEDs cycle, and wait a couple of seconds for them to pair. Link keys are stored encrypted with Windows DPAPI under `%LOCALAPPDATA%\JoyPair\direct-hci\`.
-5. After that, press any normal button on a sleeping Joy-Con to wake it up. Closing the window hides JoyPair to the system tray (you can also turn on **Start JoyPair when I sign in** in **Settings**).
+1. Download the latest `JoyPair-*-windows-x64.zip` from [Releases](https://github.com/theoabw/JoyPair/releases/latest) and extract it anywhere (no installer needed).
+2. Plug in a dedicated USB Bluetooth dongle if you have one (something like an ASUS USB-BT500, TP-Link UB500, or a CSR8510 dongle). That way your built-in Bluetooth keeps working normally for everything else.
+3. Run `joypair.exe` and pick **Instant Wake Mode** in **Settings** (or use the setup card on the **Controllers** screen).
+4. Click **Set up this dongle...** and approve the UAC prompt. JoyPair binds that dongle to Microsoft's built-in `WinUSB.sys` while leaving the OEM driver in Windows `DriverStore`. You can switch it back anytime with **Restore Windows BT**.
+5. Click **+ Pair Joy-Con**, hold the small **SYNC** button on each rail until the LEDs cycle, and wait a couple of seconds for them to pair. Link keys are stored encrypted with Windows DPAPI under `%LOCALAPPDATA%\JoyPair\direct-hci\`.
+6. After that, press any normal button on a sleeping Joy-Con to wake it up. Closing the window hides JoyPair to the system tray (you can also turn on **Start JoyPair when I sign in** in **Settings**).
 
 If you only have a single built-in Bluetooth adapter, you can still bind it under **Advanced**. Just keep in mind that Windows Bluetooth will be offline for other peripherals until you click **Restore Windows BT**, and Windows may occasionally ask for a reboot if `BTHUSB` refuses to unload in place.
 
