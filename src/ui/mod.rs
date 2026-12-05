@@ -2201,6 +2201,7 @@ impl PairingApp {
     fn overlay(&self, card: Div) -> impl IntoElement {
         div()
             .id("modal-backdrop")
+            .occlude()
             .absolute()
             .top_0()
             .left_0()
