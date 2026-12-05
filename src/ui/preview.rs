@@ -7,6 +7,7 @@ use crate::input::{
 pub(super) fn config() -> Config {
     Config {
         mode: crate::config::AppMode::WindowsBluetooth,
+        theme: crate::config::ThemePreference::System,
         auto_repair: true,
         auto_pair_any: true,
         input_monitoring: true,

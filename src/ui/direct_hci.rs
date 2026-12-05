@@ -2,7 +2,7 @@
 
 use gpui::{AnyElement, Context, Div, FontWeight, IntoElement, div, prelude::*, px, rgb, rgba};
 
-use crate::config::AppMode;
+use crate::config::{AppMode, ThemePreference};
 use crate::direct_hci::{AdapterInfo, service::DirectHciSnapshot};
 use crate::input::ControllerKind;
 
@@ -69,7 +69,7 @@ impl PairingApp {
             .px_6()
             .py_4()
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::palette().border))
             .child(
                 div()
                     .flex()
@@ -95,7 +95,7 @@ impl PairingApp {
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .text_sm()
-                                    .text_color(rgb(theme::MUTED))
+                                    .text_color(rgb(theme::palette().muted))
                                     .child(heading),
                             ),
                     ),
@@ -161,7 +161,7 @@ impl PairingApp {
         {
             body.push(
                 theme::card()
-                    .border_color(rgb(theme::RED))
+                    .border_color(rgb(theme::palette().red))
                     .child(
                         div()
                             .flex()
@@ -172,7 +172,7 @@ impl PairingApp {
                                 div()
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::RED))
+                                    .text_color(rgb(theme::palette().red))
                                     .child("Instant Wake needs attention"),
                             )
                             .child(theme::button(
@@ -189,7 +189,7 @@ impl PairingApp {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::palette().text))
                             .child(error.clone()),
                     )
                     .into_any_element(),
@@ -203,7 +203,7 @@ impl PairingApp {
                 .unwrap_or_else(|| "Active".into());
             body.push(
                 theme::card()
-                    .border_color(rgb(theme::ACCENT))
+                    .border_color(rgb(theme::palette().accent))
                     .child(
                         div()
                             .flex()
@@ -216,7 +216,7 @@ impl PairingApp {
                                     .font_weight(FontWeight::BOLD)
                                     .child("Pairing new Joy-Con"),
                             )
-                            .child(theme::badge(countdown, theme::ACCENT)),
+                            .child(theme::badge(countdown, theme::palette().accent)),
                     )
                     .child(theme::muted(
                         "Hold the small SYNC button on the Joy-Con's rail until its lights cycle. Pairing stops automatically once you're done so normal-button wakes stay fast.",
@@ -227,7 +227,7 @@ impl PairingApp {
             body.push(
                 div()
                     .text_sm()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::palette().muted))
                     .child(notice.clone())
                     .into_any_element(),
             );
@@ -300,18 +300,18 @@ impl PairingApp {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(theme::SUBTLE))
+                                                .text_color(rgb(theme::palette().subtle))
                                                 .child("Press any button to wake"),
                                         ),
                                 ),
                         )
-                        .child(theme::badge("Sleeping", theme::SUBTLE)),
+                        .child(theme::badge("Sleeping", theme::palette().subtle)),
                 );
                 if let Some(ms) = entry.last_reconnect_ms {
                     row = row.child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::SUBTLE))
+                            .text_color(rgb(theme::palette().subtle))
                             .child(format!("Last wake: {ms} ms")),
                     );
                 }
@@ -355,7 +355,7 @@ impl PairingApp {
         let busy = snap.driver_busy;
 
         let mut card = theme::card()
-            .border_color(rgb(theme::ACCENT))
+            .border_color(rgb(theme::palette().accent))
             .child(
                 div()
                     .text_lg()
@@ -387,7 +387,7 @@ impl PairingApp {
                             .gap_3()
                             .p_3()
                             .rounded_md()
-                            .bg(rgb(theme::ELEVATED))
+                            .bg(rgb(theme::palette().elevated))
                             .child(
                                 div()
                                     .flex()
@@ -407,7 +407,7 @@ impl PairingApp {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(theme::SUBTLE))
+                                            .text_color(rgb(theme::palette().subtle))
                                             .child(adapter.driver_hint.clone()),
                                     ),
                             )
@@ -465,14 +465,14 @@ impl PairingApp {
                             .gap_2()
                             .p_3()
                             .rounded_md()
-                            .bg(rgba((theme::YELLOW << 8) | 0x18))
+                            .bg(rgba((theme::palette().yellow << 8) | 0x18))
                             .border_1()
-                            .border_color(rgba((theme::YELLOW << 8) | 0x66))
+                            .border_color(rgba((theme::palette().yellow << 8) | 0x66))
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::YELLOW))
+                                    .text_color(rgb(theme::palette().yellow))
                                     .child("Recommended: plug in a dedicated USB Bluetooth dongle"),
                             )
                             .child(theme::muted(
@@ -485,7 +485,7 @@ impl PairingApp {
                             .cursor_pointer()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::ACCENT))
+                            .text_color(rgb(theme::palette().accent))
                             .child(if self.direct_advanced_open {
                                 "Hide advanced built-in adapter option"
                             } else {
@@ -526,7 +526,7 @@ impl PairingApp {
                 .gap_3()
                 .pt_2()
                 .border_t_1()
-                .border_color(rgb(theme::BORDER))
+                .border_color(rgb(theme::palette().border))
                 .child(
                     theme::muted(
                         "Prefer no driver changes? Standard Windows Bluetooth mode stays available anytime.",
@@ -551,12 +551,12 @@ impl PairingApp {
         let vpad_on = self.settings.config.virtual_gamepad;
         let (dot_color, summary) = if !vpad_on {
             (
-                theme::SUBTLE,
+                theme::palette().subtle,
                 "Virtual Xbox 360 gamepad is off — enable it in Settings for XInput games.".to_string(),
             )
         } else if !snap.driver_available {
             (
-                theme::YELLOW,
+                theme::palette().yellow,
                 "ViGEmBus driver not detected — install ViGEmBus for virtual Xbox 360 output."
                     .to_string(),
             )
@@ -568,12 +568,12 @@ impl PairingApp {
                 .map(|o| o.label.as_str())
                 .collect();
             (
-                theme::GREEN,
+                theme::palette().green,
                 format!("Xbox 360 gamepad active: {}", names.join(", ")),
             )
         } else {
             (
-                theme::GREEN,
+                theme::palette().green,
                 "Xbox 360 gamepad ready (ViGEmBus detected) — will plug in when a Joy-Con wakes."
                     .to_string(),
             )
@@ -598,7 +598,7 @@ impl PairingApp {
                                 .flex_auto()
                                 .min_w(px(0.0))
                                 .text_sm()
-                                .text_color(rgb(theme::MUTED))
+                                .text_color(rgb(theme::palette().muted))
                                 .child(summary),
                         ),
                 )
@@ -639,7 +639,7 @@ impl PairingApp {
                     .px_6()
                     .py_4()
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::palette().border))
                     .child(
                         div()
                             .flex()
@@ -654,7 +654,7 @@ impl PairingApp {
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(rgb(theme::MUTED))
+                                    .text_color(rgb(theme::palette().muted))
                                     .child(mode_label),
                             ),
                     ),
@@ -688,6 +688,7 @@ impl PairingApp {
         let mode = self.settings.config.mode;
 
         body.push(self.mode_selector_card(cx).into_any_element());
+        body.push(self.appearance_card(cx).into_any_element());
         body.push(self.background_startup_card(cx).into_any_element());
         body.push(self.gamepad_settings_card(cx).into_any_element());
 
@@ -725,14 +726,14 @@ impl PairingApp {
                 .rounded_md()
                 .border_1()
                 .border_color(rgb(if selected {
-                    theme::ACCENT
+                    theme::palette().accent
                 } else {
-                    theme::BORDER
+                    theme::palette().border
                 }))
                 .bg(if selected {
-                    rgba((theme::ACCENT << 8) | 0x1a)
+                    rgba((theme::palette().accent << 8) | 0x1a)
                 } else {
-                    rgb(theme::ELEVATED)
+                    rgb(theme::palette().elevated)
                 })
                 .child(
                     div()
@@ -745,17 +746,17 @@ impl PairingApp {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme::TEXT))
+                                .text_color(rgb(theme::palette().text))
                                 .child(title),
                         )
-                        .child(div().text_xs().text_color(rgb(theme::MUTED)).child(desc)),
+                        .child(div().text_xs().text_color(rgb(theme::palette().muted)).child(desc)),
                 )
                 .child(theme::badge(
                     if selected { "Active" } else { badge },
                     if selected {
-                        theme::GREEN
+                        theme::palette().green
                     } else {
-                        theme::SUBTLE
+                        theme::palette().subtle
                     },
                 ));
             if !busy {
@@ -786,6 +787,52 @@ impl PairingApp {
                 AppMode::WindowsBluetooth,
                 cx,
             ))
+    }
+
+    fn appearance_card(&self, cx: &mut Context<Self>) -> Div {
+        let current = self.settings.config.theme;
+        let choice = |id: &'static str, target: ThemePreference, cx: &mut Context<Self>| {
+            let selected = current == target;
+            theme::button(
+                id,
+                target.label(),
+                true,
+                if selected {
+                    theme::Tone::Primary
+                } else {
+                    theme::Tone::Secondary
+                },
+                cx.listener(move |this, _, _, cx| {
+                    if this.settings.config.theme == target {
+                        return;
+                    }
+                    this.settings.config.theme = target;
+                    if let Err(err) = this.settings.config.save() {
+                        this.state.error = Some(err);
+                    }
+                    cx.notify();
+                }),
+            )
+        };
+
+        theme::card()
+            .child(theme::section_label("APPEARANCE"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(choice("theme-system", ThemePreference::System, cx))
+                    .child(choice("theme-light", ThemePreference::Light, cx))
+                    .child(choice("theme-dark", ThemePreference::Dark, cx)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::palette().subtle))
+                    .child("System follows your Windows light or dark mode automatically."),
+            )
     }
 
     fn background_startup_card(&self, cx: &mut Context<Self>) -> Div {
@@ -909,14 +956,14 @@ impl PairingApp {
                     .items_center()
                     .gap_2()
                     .child(theme::dot(if driver_available {
-                        theme::GREEN
+                        theme::palette().green
                     } else {
-                        theme::YELLOW
+                        theme::palette().yellow
                     }))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::MUTED))
+                            .text_color(rgb(theme::palette().muted))
                             .child(if driver_available {
                                 "ViGEmBus detected."
                             } else {
@@ -939,9 +986,9 @@ impl PairingApp {
                             }
                         ),
                         if output.plugged {
-                            theme::GREEN
+                            theme::palette().green
                         } else {
-                            theme::SUBTLE
+                            theme::palette().subtle
                         },
                     )
                 },
@@ -988,9 +1035,9 @@ impl PairingApp {
                         "Windows Bluetooth"
                     },
                     if adapter.direct_ready {
-                        theme::GREEN
+                        theme::palette().green
                     } else {
-                        theme::YELLOW
+                        theme::palette().yellow
                     },
                 );
 
@@ -1037,7 +1084,7 @@ impl PairingApp {
                             .flex_auto()
                             .min_w(px(120.0))
                             .text_xs()
-                            .text_color(rgb(theme::SUBTLE))
+                            .text_color(rgb(theme::palette().subtle))
                             .child(adapter.driver_hint.clone()),
                     );
                 if let Some(btn) = action_btn {
@@ -1053,14 +1100,14 @@ impl PairingApp {
                     .rounded_md()
                     .border_1()
                     .border_color(rgb(if is_selected {
-                        theme::ACCENT
+                        theme::palette().accent
                     } else {
-                        theme::BORDER
+                        theme::palette().border
                     }))
                     .bg(if is_selected {
-                        rgba((theme::ACCENT << 8) | 0x1a)
+                        rgba((theme::palette().accent << 8) | 0x1a)
                     } else {
-                        rgb(theme::ELEVATED)
+                        rgb(theme::palette().elevated)
                     })
                     .child(
                         div()
@@ -1075,7 +1122,7 @@ impl PairingApp {
                                     .min_w(px(120.0))
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(rgb(theme::palette().text))
                                     .child(format!(
                                         "{} ({:04X}:{:04X})",
                                         adapter.label, adapter.vid, adapter.pid
@@ -1108,7 +1155,7 @@ impl PairingApp {
                     .cursor_pointer()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::ACCENT))
+                    .text_color(rgb(theme::palette().accent))
                     .child(if self.direct_advanced_open {
                         "Hide built-in adapter bind option"
                     } else {
@@ -1155,7 +1202,7 @@ impl PairingApp {
                         .id("direct-diag-toggle")
                         .cursor_pointer()
                         .text_xs()
-                        .text_color(rgb(theme::ACCENT))
+                        .text_color(rgb(theme::palette().accent))
                         .child(if open { "Hide" } else { "Show" })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.direct_log_open = !this.direct_log_open;
@@ -1175,14 +1222,14 @@ impl PairingApp {
                         .flex()
                         .flex_wrap()
                         .gap_2()
-                        .child(theme::badge(format!("Host {addr}"), theme::ACCENT)),
+                        .child(theme::badge(format!("Host {addr}"), theme::palette().accent)),
                 );
             }
             if let Some(fw) = &snap.firmware_status {
                 card = card.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(rgb(theme::palette().muted))
                         .child(format!("Firmware: {fw}")),
                 );
             }
@@ -1216,7 +1263,7 @@ impl PairingApp {
                         .gap_3()
                         .p_2()
                         .rounded_md()
-                        .bg(rgb(theme::ELEVATED))
+                        .bg(rgb(theme::palette().elevated))
                         .child(
                             div()
                                 .flex()
@@ -1233,7 +1280,7 @@ impl PairingApp {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(theme::SUBTLE))
+                                        .text_color(rgb(theme::palette().subtle))
                                         .child(addr.to_string()),
                                 ),
                         )
@@ -1261,12 +1308,12 @@ impl PairingApp {
                 .gap_1()
                 .p_3()
                 .rounded_md()
-                .bg(rgb(theme::RAIL));
+                .bg(rgb(theme::palette().rail));
             for line in snap.logs.iter().rev().take(12).rev() {
                 list = list.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(rgb(theme::palette().muted))
                         .child(line.clone()),
                 );
             }
@@ -1441,7 +1488,7 @@ impl PairingApp {
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(theme::YELLOW))
+                    .text_color(rgb(theme::palette().yellow))
                     .child(warning),
             )
             .child(theme::muted(
@@ -1450,7 +1497,7 @@ impl PairingApp {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::SUBTLE))
+                    .text_color(rgb(theme::palette().subtle))
                     .child(format!("PnP Instance: {instance_id}")),
             )
             .child(
@@ -1488,14 +1535,14 @@ impl PairingApp {
 
 pub(super) fn direct_hci_heading(snap: &DirectHciSnapshot) -> (String, u32) {
     if !snap.supported {
-        return ("Windows or Linux required".into(), theme::YELLOW);
+        return ("Windows or Linux required".into(), theme::palette().yellow);
     }
     if snap.driver_busy {
-        return ("Switching USB driver...".into(), theme::YELLOW);
+        return ("Switching USB driver...".into(), theme::palette().yellow);
     }
     if snap.running {
         if !snap.ready {
-            return ("Starting Bluetooth adapter...".into(), theme::YELLOW);
+            return ("Starting Bluetooth adapter...".into(), theme::palette().yellow);
         }
         if snap.pairing_mode {
             let secs = snap
@@ -1504,7 +1551,7 @@ pub(super) fn direct_hci_heading(snap: &DirectHciSnapshot) -> (String, u32) {
                 .unwrap_or_default();
             return (
                 format!("Pairing — hold SYNC on your Joy-Con{secs}"),
-                theme::ACCENT,
+                theme::palette().accent,
             );
         }
         let live = snap.controllers.len();
@@ -1514,24 +1561,24 @@ pub(super) fn direct_hci_heading(snap: &DirectHciSnapshot) -> (String, u32) {
                     "{live} Joy-Con{} connected",
                     if live == 1 { "" } else { "s" }
                 ),
-                theme::GREEN,
+                theme::palette().green,
             );
         }
         return (
             "Ready — press any button on a paired Joy-Con".into(),
-            theme::GREEN,
+            theme::palette().green,
         );
     }
     if let Some(ready) = snap.adapters.iter().find(|a| a.direct_ready) {
-        return (format!("Connecting to {}...", ready.label), theme::YELLOW);
+        return (format!("Connecting to {}...", ready.label), theme::palette().yellow);
     }
     if !snap.adapters.is_empty() {
         return (
             "One-time adapter setup needed".into(),
-            theme::YELLOW,
+            theme::palette().yellow,
         );
     }
-    ("Plug in a USB Bluetooth dongle".into(), theme::SUBTLE)
+    ("Plug in a USB Bluetooth dongle".into(), theme::palette().subtle)
 }
 
 #[cfg(test)]

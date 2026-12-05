@@ -32,11 +32,52 @@ impl AppMode {
     }
 }
 
+/// UI color theme preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ThemePreference {
+    /// Follow the operating system's light or dark appearance.
+    #[default]
+    System,
+    /// Always use the light palette.
+    Light,
+    /// Always use the dark palette.
+    Dark,
+}
+
+impl ThemePreference {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "system" | "auto" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
 /// Settings shared by the window and the Bluetooth worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     /// Selected connection mode (`windows` or `direct_hci`).
     pub mode: AppMode,
+    /// UI color theme (`system`, `light`, or `dark`).
+    pub theme: ThemePreference,
     /// Opt-in: remove the Windows pairing as soon as a known Joy-Con loses its
     /// link, so the next SYNC-mode appearance can be paired again.
     pub auto_repair: bool,
@@ -63,6 +104,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             mode: AppMode::WindowsBluetooth,
+            theme: ThemePreference::System,
             auto_repair: false,
             auto_pair_any: false,
             input_monitoring: false,
@@ -110,8 +152,9 @@ impl Config {
                 .map_err(|error| format!("Couldn't create settings folder: {error}"))?;
         }
         let text = format!(
-            "mode={}\nauto_repair={}\nauto_pair_any={}\ninput_monitoring={}\nvirtual_gamepad={}\nmerge_joycons={}\nswap_ab_xy={}\ndirect_hci_sleep_on_stop={}\nstart_with_windows={}\nminimize_to_tray={}\n",
+            "mode={}\ntheme={}\nauto_repair={}\nauto_pair_any={}\ninput_monitoring={}\nvirtual_gamepad={}\nmerge_joycons={}\nswap_ab_xy={}\ndirect_hci_sleep_on_stop={}\nstart_with_windows={}\nminimize_to_tray={}\n",
             self.mode.as_str(),
+            self.theme.as_str(),
             self.auto_repair,
             self.auto_pair_any,
             self.input_monitoring,
@@ -142,6 +185,11 @@ impl Config {
                 "mode" => {
                     if let Some(parsed) = AppMode::parse(value) {
                         config.mode = parsed;
+                    }
+                }
+                "theme" => {
+                    if let Some(parsed) = ThemePreference::parse(value) {
+                        config.theme = parsed;
                     }
                 }
                 "auto_repair" => {
@@ -214,6 +262,7 @@ mod tests {
     #[test]
     fn defaults_are_safe_and_reversible() {
         let config = Config::default();
+        assert_eq!(config.theme, ThemePreference::System);
         assert!(!config.auto_repair);
         assert!(!config.auto_pair_any);
         assert!(!config.input_monitoring);
@@ -258,6 +307,7 @@ mod tests {
         ));
         let config = Config {
             mode: AppMode::DirectHci,
+            theme: ThemePreference::Light,
             auto_repair: true,
             auto_pair_any: true,
             input_monitoring: true,
