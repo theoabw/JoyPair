@@ -1,6 +1,6 @@
 # JoyPair agent guide
 
-JoyPair is a Rust 2024 desktop app and CLI for waking, pairing, and using Nintendo Switch controllers on Windows 11 and Linux. Run commands from the repository root. The minimum Rust version is declared in `Cargo.toml`.
+JoyPair is a desktop app and CLI written in Rust for waking, pairing, and using Nintendo Switch controllers on Windows 11 and Linux. Run commands from the repository root. `Cargo.toml` declares the Rust 2024 edition and the minimum compiler version.
 
 ## Repository map
 
