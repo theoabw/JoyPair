@@ -424,11 +424,19 @@ impl WorkerState {
                 if let Some(addr_str) = key.strip_prefix("direct-hci:")
                     && let Some(addr) = BdAddr::parse(addr_str)
                 {
-                    let _ = session.host.send_rumble(
+                    tracing::debug!(
+                        addr = %addr,
+                        large = motors.large,
+                        small = motors.small,
+                        "Sending Direct HCI rumble"
+                    );
+                    if let Err(err) = session.host.send_rumble(
                         session.transport.as_mut(),
                         addr,
                         encode_hd_rumble(motors),
-                    );
+                    ) {
+                        tracing::warn!(addr = %addr, error = %err, "Direct HCI rumble send failed");
+                    }
                 }
             }
         }

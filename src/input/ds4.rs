@@ -241,7 +241,7 @@ pub(crate) mod win {
     const IOCTL_XUSB_REQUEST_NOTIFICATION: u32 = 0x2AE804;
     const IOCTL_XUSB_SUBMIT_REPORT: u32 = 0x2AA808;
     const IOCTL_DS4_SUBMIT_REPORT: u32 = 0x2AA80C;
-    const IOCTL_DS4_REQUEST_NOTIFICATION: u32 = 0x2AE810;
+    const IOCTL_DS4_REQUEST_NOTIFICATION: u32 = 0x2AA810;
 
     const TARGET_TYPE_XBOX360_WIRED: i32 = 0;
     const TARGET_TYPE_DUALSHOCK4_WIRED: i32 = 2;
@@ -376,11 +376,19 @@ pub(crate) mod win {
                             large: self.notify_buf.large_motor,
                             small: self.notify_buf.small_motor,
                         };
+                        tracing::debug!(
+                            transferred,
+                            large = self.notify_buf.large_motor,
+                            small = self.notify_buf.small_motor,
+                            led = self.notify_buf.led_number,
+                            "ViGEmBus X360 notify"
+                        );
                         self.arm_notify();
                     }
                     Err(_) => {
                         let err = unsafe { GetLastError() };
                         if err != ERROR_IO_INCOMPLETE {
+                            tracing::warn!(error = err.0, "ViGEmBus X360 poll_rumble failed");
                             self.notify_pending = false;
                         }
                         break;
@@ -417,8 +425,18 @@ pub(crate) mod win {
                     small: self.notify_buf.small_motor,
                 };
                 self.notify_pending = false;
-            } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
-                self.notify_pending = true;
+                tracing::debug!(
+                    large = self.rumble.large,
+                    small = self.rumble.small,
+                    "ViGEmBus X360 sync notify"
+                );
+            } else {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_IO_PENDING {
+                    self.notify_pending = true;
+                } else {
+                    tracing::warn!(error = err.0, "ViGEmBus X360 arm_notify failed");
+                }
             }
         }
     }
@@ -503,11 +521,21 @@ pub(crate) mod win {
                             large: self.notify_buf.large_motor,
                             small: self.notify_buf.small_motor,
                         };
+                        tracing::debug!(
+                            transferred,
+                            large = self.notify_buf.large_motor,
+                            small = self.notify_buf.small_motor,
+                            r = self.notify_buf.lightbar_r,
+                            g = self.notify_buf.lightbar_g,
+                            b = self.notify_buf.lightbar_b,
+                            "ViGEmBus DS4 notify"
+                        );
                         self.arm_notify();
                     }
                     Err(_) => {
                         let err = unsafe { GetLastError() };
                         if err != ERROR_IO_INCOMPLETE {
+                            tracing::warn!(error = err.0, "ViGEmBus DS4 poll_rumble failed");
                             self.notify_pending = false;
                         }
                         break;
@@ -544,8 +572,18 @@ pub(crate) mod win {
                     small: self.notify_buf.small_motor,
                 };
                 self.notify_pending = false;
-            } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
-                self.notify_pending = true;
+                tracing::debug!(
+                    large = self.rumble.large,
+                    small = self.rumble.small,
+                    "ViGEmBus DS4 sync notify"
+                );
+            } else {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_IO_PENDING {
+                    self.notify_pending = true;
+                } else {
+                    tracing::warn!(error = err.0, size, "ViGEmBus DS4 arm_notify failed");
+                }
             }
         }
     }
