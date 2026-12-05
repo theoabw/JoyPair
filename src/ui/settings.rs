@@ -113,6 +113,10 @@ pub(super) fn phase_detail(phase: &AutoRepairPhase, unpair: bool, auto_pair: boo
                 format!(
                     "Put Joy-Con {letter} in SYNC mode. Press and hold SYNC until the lights cycle, then JoyPair pairs it."
                 )
+            } else if cfg!(target_os = "linux") {
+                format!(
+                    "Click + Pair Joy-Con, then hold SYNC on Joy-Con {letter} until the lights cycle."
+                )
             } else {
                 format!(
                     "Put Joy-Con {letter} in SYNC mode. Press and hold SYNC until the lights cycle, then select Pair."
@@ -143,6 +147,7 @@ pub(super) fn waiting_for_side(snapshot: &Snapshot, side: Side) -> bool {
         && matches!(snapshot.auto_repair_phase, AutoRepairPhase::WaitingForSync { side: waiting } if waiting == side)
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 pub(super) fn manual_pair_visible(snapshot: &Snapshot, device: &Device) -> bool {
     !waiting_for_side(snapshot, device.side)
 }
@@ -243,7 +248,11 @@ mod tests {
                 true,
                 false
             )
-            .contains("select Pair")
+            .contains(if cfg!(target_os = "linux") {
+                "+ Pair Joy-Con"
+            } else {
+                "select Pair"
+            })
         );
         assert!(phase_detail(&AutoRepairPhase::Armed, true, false).contains("disconnect"));
         assert!(phase_detail(&AutoRepairPhase::Armed, false, true).contains("pairing mode"));

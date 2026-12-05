@@ -29,6 +29,8 @@ type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, O
 struct BluezState {
     adapter: AdapterState,
     powered_adapter_path: Option<String>,
+    adapter_paths_by_address: HashMap<String, String>,
+    powered_adapters: Vec<String>,
     discovering: bool,
     devices: Vec<Device>,
     device_addresses: HashMap<String, String>,
@@ -64,6 +66,7 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
     let mut last_snapshot: Option<Snapshot> = None;
     let mut last_poll = Instant::now() - POLL_INTERVAL;
     let mut last_fast_wake_attempt: Option<Instant> = None;
+    let mut deferred_bond_removals: HashSet<(String, String)> = HashSet::new();
 
     // On Linux BlueZ, GetManagedObjects already lists all paired controllers
     // immediately without running active BR/EDR inquiry on startup (which could
@@ -78,6 +81,23 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
                     should_poll = true;
                     match cmd {
                         Command::Shutdown => break 'worker,
+                        Command::RemoveBondAfterDirectPairing { controller, adapter } => {
+                            let controller = controller.filename_token().replace('-', "");
+                            let adapter = adapter.filename_token().replace('-', "");
+                            if let Ok(state) = query_bluez(&conn) {
+                                for (address, path) in &state.adapter_paths_by_address {
+                                    if state.devices.iter().any(|device| {
+                                        device.paired
+                                            && state.device_addresses.get(&device.id) == Some(&controller)
+                                            && state.device_adapters.get(&device.id) == Some(path)
+                                    }) {
+                                        deferred_bond_removals.insert((address.clone(), controller.clone()));
+                                    }
+                                }
+                            }
+                            // The Direct HCI adapter may be absent from BlueZ until released.
+                            deferred_bond_removals.insert((adapter, controller));
+                        }
                         Command::DisconnectForDirectHci(ids, reply) => {
                             let mut failures = Vec::new();
                             for id in ids {
@@ -172,7 +192,7 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
                         Command::Pair(id) => {
                             busy = Some(id.clone());
                             emit_busy(&conn, &mut last_snapshot, &auto_repair, &busy, pairing_deadline, &events);
-                            if let Err(err) = pair_and_connect(&conn, &id) {
+                            if let Err(err) = pair_and_connect(&conn, &id, &events) {
                                 tracing::error!(device = %id, error = %err, "BlueZ manual Pair failed");
                                 let _ = events.send(Event::Error(err));
                             } else {
@@ -240,7 +260,18 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
         if should_poll {
             last_poll = Instant::now();
             match query_bluez(&conn) {
-                Ok(state) => {
+                Ok(mut state) => {
+                    deferred_bond_removals.retain(|(adapter, controller)| {
+                        let Some(path) = state.adapter_paths_by_address.get(adapter).cloned() else {
+                            return true;
+                        };
+                        if !state.powered_adapters.contains(&path) {
+                            return true;
+                        }
+                        remove_bond_after_direct_pairing(
+                            &conn, &mut state, controller, &path, &events,
+                        )
+                    });
                     // On BlueZ 5.8x, Adapter1.Connectable can default to false, which turns
                     // Page Scan off and blocks sleeping Joy-Cons from waking on a button press.
                     // Ensure Connectable=true whenever at least one Joy-Con is paired.
@@ -381,7 +412,7 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
                             busy = Some(id.clone());
                             snapshot.busy = busy.clone();
                             publish(&mut last_snapshot, snapshot.clone(), &events);
-                            let res = pair_and_connect(&conn, &id);
+                            let res = pair_and_connect(&conn, &id, &events);
                             busy = None;
                             match res {
                                 Ok(()) => {
@@ -416,7 +447,7 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
                         publish(&mut last_snapshot, snapshot.clone(), &events);
                         let res = match AutoRepair::token_step(req.token) {
                             Step::Remove => remove_device(&conn, &req.id),
-                            Step::Pair => pair_and_connect(&conn, &req.id),
+                            Step::Pair => pair_and_connect(&conn, &req.id, &events),
                         };
                         busy = None;
                         auto_repair.complete(req.token, res.is_ok());
@@ -504,10 +535,14 @@ fn query_bluez(conn: &Connection) -> Result<BluezState, String> {
 
     let mut adapter_states = Vec::new();
     let mut powered_adapters: Vec<String> = Vec::new();
+    let mut adapter_paths_by_address = HashMap::new();
     let mut discovering = false;
 
     for (path, ifaces) in &objects {
         if let Some(props) = ifaces.get("org.bluez.Adapter1") {
+            if let Some(address) = prop_str(props, "Address").and_then(|a| normalize_address(&a)) {
+                adapter_paths_by_address.insert(address, path.as_str().to_string());
+            }
             let powered = prop_bool(props, "Powered").unwrap_or(false);
             let is_disc = prop_bool(props, "Discovering").unwrap_or(false);
             if is_disc {
@@ -597,6 +632,8 @@ fn query_bluez(conn: &Connection) -> Result<BluezState, String> {
     Ok(BluezState {
         adapter: aggregate_adapter_states(&adapter_states),
         powered_adapter_path,
+        adapter_paths_by_address,
+        powered_adapters,
         discovering,
         devices,
         device_addresses,
@@ -682,7 +719,11 @@ impl JoyPairBluezAgent {
     fn cancel(&self) {}
 }
 
-fn pair_and_connect(conn: &Connection, device_path: &str) -> Result<(), String> {
+fn pair_and_connect(
+    conn: &Connection,
+    device_path: &str,
+    events: &Sender<Event>,
+) -> Result<(), String> {
     let adapter_path = device_path
         .rsplit_once('/')
         .map(|(parent, _)| parent.to_string())
@@ -735,12 +776,15 @@ fn pair_and_connect(conn: &Connection, device_path: &str) -> Result<(), String> 
         }
 
         tracing::info!(device = %device_path, agent_registered, "Calling BlueZ Device1.Pair()");
-        if let Err(err) = dev.call::<_, _, ()>("Pair", &()) {
-            let msg = err.to_string();
-            if !msg.contains("AlreadyExists") {
-                return Err(format!("BlueZ Pair failed: {msg}"));
+        let new_pairing = match dev.call::<_, _, ()>("Pair", &()) {
+            Ok(()) => !already_paired || !already_bonded,
+            Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.bluez.Error.AlreadyExists" =>
+            {
+                false
             }
-        }
+            Err(error) => return Err(format!("BlueZ Pair failed: {error}")),
+        };
 
         // Mark Trusted so BlueZ accepts normal-button wakes from this Joy-Con.
         if let Err(err) = dev.set_property("Trusted", true) {
@@ -761,6 +805,16 @@ fn pair_and_connect(conn: &Connection, device_path: &str) -> Result<(), String> 
             if !msg.contains("AlreadyConnected") {
                 return Err(format!("BlueZ paired, but HID Connect failed: {msg}"));
             }
+        }
+        if new_pairing
+            && dev
+                .get_property::<String>("Name")
+                .or_else(|_| dev.get_property::<String>("Alias"))
+                .is_ok_and(|name| joycon_side(&name).is_some())
+            && let Ok(address) = dev.get_property::<String>("Address")
+            && let Some(addr) = crate::direct_hci::BdAddr::parse(&address)
+        {
+            let _ = events.send(Event::NewBluezPairing(addr));
         }
         Ok(())
     })();
@@ -797,6 +851,42 @@ fn disconnect_device(conn: &Connection, device_path: &str) -> Result<(), String>
     }
 }
 
+/// Returns whether to retry once BlueZ finishes bringing the adapter up.
+fn remove_bond_after_direct_pairing(
+    conn: &Connection,
+    state: &mut BluezState,
+    address: &str,
+    adapter_path: &str,
+    events: &Sender<Event>,
+) -> bool {
+    let Some(index) = state.devices.iter().position(|device| {
+        device.paired
+            && device.bluetooth_connected != Some(true)
+            && state.device_addresses.get(&device.id).map(String::as_str) == Some(address)
+            && state.device_adapters.get(&device.id).map(String::as_str) == Some(adapter_path)
+    }) else {
+        return false;
+    };
+    let id = &state.devices[index].id;
+    match remove_device_from_adapter(conn, adapter_path, id) {
+        Ok(()) => {
+            tracing::info!(device = %id, "Removed old BlueZ pairing after Instant Wake pairing");
+            state.devices.remove(index);
+            let _ = events.send(Event::BluezBondRemoved(address.to_owned()));
+        }
+        Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.bluez.Error.NotReady" => {
+            return true;
+        }
+        Err(error) => {
+            tracing::warn!(device = %id, %error, "Couldn't remove old BlueZ pairing");
+            let _ = events.send(Event::Error(format!(
+                "Paired in Instant Wake, but couldn't remove the old BlueZ pairing: {error}"
+            )));
+        }
+    }
+    false
+}
+
 fn remove_device(conn: &Connection, device_path: &str) -> Result<(), String> {
     let state = query_bluez(conn)?;
     let adapter_path = state
@@ -809,13 +899,18 @@ fn remove_device(conn: &Connection, device_path: &str) -> Result<(), String> {
         })
         .ok_or_else(|| format!("Couldn't determine BlueZ adapter for {device_path}."))?;
 
-    let adapter = Proxy::new(conn, "org.bluez", adapter_path.as_str(), "org.bluez.Adapter1")
-        .map_err(|e| format!("Couldn't open BlueZ adapter {adapter_path}: {e}"))?;
-    let obj = ObjectPath::try_from(device_path)
-        .map_err(|e| format!("Invalid BlueZ device path '{device_path}': {e}"))?;
-    adapter
-        .call::<_, _, ()>("RemoveDevice", &(obj,))
-        .map_err(|e| format!("BlueZ RemoveDevice failed: {e}"))
+    remove_device_from_adapter(conn, &adapter_path, device_path)
+        .map_err(|error| format!("BlueZ RemoveDevice failed: {error}"))
+}
+
+fn remove_device_from_adapter(
+    conn: &Connection,
+    adapter_path: &str,
+    device_path: &str,
+) -> Result<(), zbus::Error> {
+    let adapter = Proxy::new(conn, "org.bluez", adapter_path, "org.bluez.Adapter1")?;
+    let object = ObjectPath::try_from(device_path)?;
+    adapter.call("RemoveDevice", &(object,))
 }
 
 fn prop_bool(props: &HashMap<String, OwnedValue>, key: &str) -> Option<bool> {

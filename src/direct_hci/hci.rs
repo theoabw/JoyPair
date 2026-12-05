@@ -194,6 +194,7 @@ pub struct HciHost {
     merge_joycons: bool,
     inquiry_active: bool,
     connecting_addrs: HashSet<BdAddr>,
+    rejected_pairing_keys: HashSet<BdAddr>,
     pending_wake_start: HashMap<BdAddr, Instant>,
     connections: HashMap<u16, Connection>,
     /// ACL packets received on Bulk IN before `EVT_CONNECTION_COMPLETE` arrived
@@ -216,6 +217,7 @@ impl HciHost {
             merge_joycons: true,
             inquiry_active: false,
             connecting_addrs: HashSet::new(),
+            rejected_pairing_keys: HashSet::new(),
             pending_wake_start: HashMap::new(),
             connections: HashMap::new(),
             early_acl: HashMap::new(),
@@ -355,6 +357,9 @@ impl HciHost {
         enabled: bool,
     ) -> Result<(), String> {
         self.pairing_enabled = enabled;
+        if !enabled {
+            self.rejected_pairing_keys.clear();
+        }
         if !self.is_ready() {
             return Ok(());
         }
@@ -827,7 +832,16 @@ impl HciHost {
         le.copy_from_slice(&params[0..6]);
         let addr = BdAddr::from_le_bytes(le);
 
-        if let Some(stored) = self.store.get(addr) {
+        let outgoing = self.connecting_addrs.contains(&addr)
+            || self
+                .connections
+                .values()
+                .any(|c| c.addr == addr && c.outgoing);
+        let retrying_pair =
+            self.pairing_enabled && outgoing && self.rejected_pairing_keys.contains(&addr);
+        if !retrying_pair
+            && let Some(stored) = self.store.get(addr)
+        {
             let mut reply = [0u8; 22];
             reply[0..6].copy_from_slice(&addr.to_le_bytes());
             reply[6..22].copy_from_slice(&stored.link_key.0);
@@ -855,6 +869,7 @@ impl HciHost {
             .find(|c| c.addr == addr && c.kind_confirmed)
             .map(|c| c.kind);
         self.store.upsert(addr, LinkKey(key), key_type, kind)?;
+        self.rejected_pairing_keys.remove(&addr);
         self.events
             .push_back(DirectHciEvent::PairingStored { addr, kind });
         Ok(())
@@ -909,6 +924,23 @@ impl HciHost {
             self.events.push_back(DirectHciEvent::Log(format!(
                 "HCI Authentication failed on handle 0x{handle:04X}: status=0x{status:02X}"
             )));
+            const PIN_OR_KEY_MISSING: u8 = 0x06;
+            if status == PIN_OR_KEY_MISSING
+                && self.pairing_enabled
+                && let Some(conn) = self.connections.get(&handle)
+                && conn.outgoing
+                && self.store.contains(conn.addr)
+                && self.rejected_pairing_keys.insert(conn.addr)
+            {
+                self.events.push_back(DirectHciEvent::Log(format!(
+                    "Saved key rejected by {}; retrying pairing with a fresh key.",
+                    conn.addr
+                )));
+                let mut disconnect = [0u8; 3];
+                disconnect[..2].copy_from_slice(&handle.to_le_bytes());
+                disconnect[2] = 0x13; // Remote User Terminated Connection
+                transport.send_cmd(OPCODE_DISCONNECT, &disconnect)?;
+            }
             return Ok(());
         }
         if self.connections.get(&handle).is_some_and(|c| c.outgoing) {
@@ -1493,6 +1525,65 @@ mod tests {
         assert!(t
             .sent_cmds
             .contains(&(OPCODE_WRITE_SCAN_ENABLE, vec![0x02])));
+    }
+
+    #[test]
+    fn explicit_pairing_retries_a_missing_key_without_forgetting_the_bond() {
+        let addr = BdAddr::parse("02:AA:BB:CC:DD:01").unwrap();
+        let other = BdAddr::parse("02:AA:BB:CC:DD:02").unwrap();
+        let mut store = KeyStore::in_memory();
+        for controller in [addr, other] {
+            store
+                .upsert(controller, LinkKey([0x42; 16]), 0x04, None)
+                .unwrap();
+        }
+        let mut host = HciHost::with_store(store, true);
+        let mut transport = MockTransport::default();
+
+        host.connecting_addrs.insert(addr);
+        let mut complete = vec![0, 1, 0];
+        complete.extend_from_slice(&addr.to_le_bytes());
+        complete.extend_from_slice(&[0x01, 0x00]);
+        host.handle_connection_complete(&mut transport, &complete)
+            .unwrap();
+        host.handle_link_key_request(&mut transport, &addr.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            transport.sent_cmds.last().unwrap().0,
+            OPCODE_LINK_KEY_REQUEST_REPLY
+        );
+
+        host.handle_auth_complete(&mut transport, &[0x06, 1, 0])
+            .unwrap();
+        assert_eq!(
+            transport.sent_cmds.last(),
+            Some(&(OPCODE_DISCONNECT, vec![1, 0, 0x13]))
+        );
+        host.handle_disconnection_complete(&mut transport, &[0, 1, 0, 0x16])
+            .unwrap();
+
+        host.connecting_addrs.insert(addr);
+        host.handle_link_key_request(&mut transport, &addr.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            transport.sent_cmds.last().unwrap().0,
+            OPCODE_LINK_KEY_REQUEST_NEG_REPLY
+        );
+        host.handle_link_key_request(&mut transport, &other.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            transport.sent_cmds.last().unwrap().0,
+            OPCODE_LINK_KEY_REQUEST_REPLY
+        );
+        assert!(host.store.contains(addr));
+
+        host.set_pairing_mode(&mut transport, false).unwrap();
+        host.handle_link_key_request(&mut transport, &addr.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            transport.sent_cmds.last().unwrap().0,
+            OPCODE_LINK_KEY_REQUEST_REPLY
+        );
     }
 
     #[test]

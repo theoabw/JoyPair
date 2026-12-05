@@ -261,6 +261,21 @@ impl PairingApp {
             );
         }
 
+        #[cfg(target_os = "linux")]
+        if snap.bonds_to_repair > 0 {
+            let message = if snap.bonds_to_repair == 1 {
+                "A Joy-Con was paired with BlueZ and its old Instant Wake pairing was removed."
+            } else {
+                "Joy-Cons were paired with BlueZ and their old Instant Wake pairings were removed."
+            };
+            body.push(
+                theme::card()
+                    .child(theme::muted(message))
+                    .child(theme::muted("Click + Pair Joy-Con and hold SYNC on each Joy-Con you want to use with Instant Wake."))
+                    .into_any_element(),
+            );
+        }
+
         let os_bt_connected: Vec<(String, String)> = self
             .state
             .snapshot

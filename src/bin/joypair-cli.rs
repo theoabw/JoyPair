@@ -623,6 +623,10 @@ fn execute(options: Options) -> Result<(), String> {
                 }
                 Event::Error(error) => return Err(error),
                 Event::Notice(message) => println!("{message}"),
+                #[cfg(target_os = "linux")]
+                Event::BluezBondRemoved(address) => println!("Removed old BlueZ pairing for {address}."),
+                #[cfg(target_os = "linux")]
+                Event::NewBluezPairing(_) => {}
             }
         }
         if options.action != "watch" && start.elapsed() >= Duration::from_secs(options.seconds) {

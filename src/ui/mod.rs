@@ -245,13 +245,31 @@ struct ViewState {
     error: Option<String>,
     notice: Option<String>,
     pending_removal: Option<Device>,
+    #[cfg(target_os = "linux")]
+    bluez_bonds_to_repair: std::collections::HashSet<String>,
     details_open: bool,
 }
 
 impl ViewState {
     fn apply(&mut self, event: Event) {
         match event {
-            Event::Snapshot(snapshot) => self.snapshot = Some(snapshot),
+            Event::Snapshot(snapshot) => {
+                #[cfg(target_os = "linux")]
+                if !self.bluez_bonds_to_repair.is_empty() {
+                    for device in snapshot.devices.iter().filter(|device| device.paired) {
+                        if let Some((_, address)) = device.id.rsplit_once("/dev_") {
+                            self.bluez_bonds_to_repair.remove(&address.replace('_', ""));
+                        }
+                    }
+                }
+                self.snapshot = Some(snapshot);
+            }
+            #[cfg(target_os = "linux")]
+            Event::NewBluezPairing(_) => {}
+            #[cfg(target_os = "linux")]
+            Event::BluezBondRemoved(address) => {
+                self.bluez_bonds_to_repair.insert(address);
+            }
             Event::Error(error) => {
                 self.error = Some(error);
                 self.notice = None;
@@ -360,10 +378,15 @@ impl PairingApp {
             Some("settings") => View::Settings,
             _ => View::Controllers,
         };
+        let backend = BluetoothService::start_with_auto_scan(
+            auto_scan && !preview_mode && config.mode == AppMode::WindowsBluetooth,
+        );
+        #[cfg(target_os = "linux")]
+        let direct_hci = DirectHciService::start_with_bluez(input_settings, backend.command_sender());
+        #[cfg(not(target_os = "linux"))]
+        let direct_hci = DirectHciService::start(input_settings);
         let mut app = Self {
-            backend: BluetoothService::start_with_auto_scan(
-                auto_scan && !preview_mode && config.mode == AppMode::WindowsBluetooth,
-            ),
+            backend,
             state: ViewState::default(),
             submitted: false,
             preview_mode,
@@ -372,7 +395,7 @@ impl PairingApp {
             view: initial_view,
             input: InputService::start(input_settings),
             input_snapshot: InputSnapshot::empty(input_settings),
-            direct_hci: DirectHciService::start(input_settings),
+            direct_hci,
             direct_hci_snapshot: DirectHciSnapshot::initial(input_settings),
             #[cfg(target_os = "linux")]
             direct_handoff: None,
@@ -512,6 +535,11 @@ impl PairingApp {
             return;
         }
         for event in self.backend.drain_events() {
+            #[cfg(target_os = "linux")]
+            if let Event::NewBluezPairing(addr) = &event {
+                self.direct_hci.remove_bond_after_bluez_pairing(*addr);
+                continue;
+            }
             // A backend event acknowledges a queued command. The snapshot's busy
             // flag remains authoritative while that operation runs.
             self.submitted = false;
@@ -1285,6 +1313,21 @@ impl PairingApp {
             );
         }
 
+        #[cfg(target_os = "linux")]
+        if !self.state.bluez_bonds_to_repair.is_empty() {
+            let message = if self.state.bluez_bonds_to_repair.len() == 1 {
+                "A Joy-Con was moved to Instant Wake and its old BlueZ pairing was removed."
+            } else {
+                "Joy-Cons were moved to Instant Wake and their old BlueZ pairings were removed."
+            };
+            body.push(
+                theme::card()
+                    .child(theme::muted(message))
+                    .child(theme::muted("Click + Pair Joy-Con and hold SYNC on each Joy-Con you want to use with BlueZ."))
+                    .into_any_element(),
+            );
+        }
+
         let devices = snapshot
             .map(|snapshot| snapshot.devices.clone())
             .unwrap_or_default();
@@ -1526,6 +1569,7 @@ impl PairingApp {
 
     fn controller_card(&self, device: &Device, cx: &mut Context<Self>) -> Div {
         let snapshot = self.state.snapshot.as_ref();
+        #[cfg(not(target_os = "linux"))]
         let manual_visible =
             snapshot.is_none_or(|snapshot| settings::manual_pair_visible(snapshot, device));
         let pairing_label =
@@ -1540,6 +1584,7 @@ impl PairingApp {
             Side::Left => "Left controller",
             Side::Right => "Right controller",
         };
+        #[cfg(not(target_os = "linux"))]
         let pair_id = device.id.clone();
         let remove_device = device.clone();
 
@@ -1620,6 +1665,7 @@ impl PairingApp {
         }
 
         let mut actions = div().flex().items_center().flex_wrap().gap_2();
+        #[cfg(not(target_os = "linux"))]
         if manual_visible && !device.paired {
             actions = actions.child(theme::button(
                 format!("pair-{}", device.id),
@@ -1674,7 +1720,9 @@ impl PairingApp {
                     |_, _, _| {},
                 ));
         }
-        card = card.child(actions);
+        if !cfg!(target_os = "linux") || device.paired {
+            card = card.child(actions);
+        }
 
         if device.paired && device.bluetooth_connected != Some(true) {
             let hint = if cfg!(target_os = "linux")
@@ -2747,6 +2795,34 @@ mod tests {
             bluetooth_connected: None,
             hid_status: HidStatus::Unavailable,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bluez_repair_message_tracks_only_removed_bonds_until_they_are_paired_again() {
+        let mut state = ViewState::default();
+        assert!(state.bluez_bonds_to_repair.is_empty());
+
+        state.apply(Event::BluezBondRemoved("020000000001".into()));
+        state.apply(Event::BluezBondRemoved("020000000002".into()));
+        let mut left = device("/org/bluez/hci0/dev_02_00_00_00_00_01");
+        left.paired = false;
+        state.apply(Event::Snapshot(Snapshot {
+            devices: vec![left, device("/org/bluez/hci0/dev_02_00_00_00_00_03")],
+            ..Snapshot::default()
+        }));
+        assert_eq!(state.bluez_bonds_to_repair.len(), 2);
+
+        state.apply(Event::Snapshot(Snapshot {
+            devices: vec![device("/org/bluez/hci0/dev_02_00_00_00_00_01")],
+            ..Snapshot::default()
+        }));
+        assert_eq!(state.bluez_bonds_to_repair.len(), 1);
+        state.apply(Event::Snapshot(Snapshot {
+            devices: vec![device("/org/bluez/hci1/dev_02_00_00_00_00_02")],
+            ..Snapshot::default()
+        }));
+        assert!(state.bluez_bonds_to_repair.is_empty());
     }
 
     #[test]

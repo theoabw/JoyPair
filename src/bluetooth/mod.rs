@@ -210,6 +210,11 @@ pub enum Command {
     #[cfg(target_os = "linux")]
     DisconnectForDirectHci(Vec<String>, Sender<Result<(), String>>),
     #[cfg(target_os = "linux")]
+    RemoveBondAfterDirectPairing {
+        controller: crate::direct_hci::BdAddr,
+        adapter: crate::direct_hci::BdAddr,
+    },
+    #[cfg(target_os = "linux")]
     Shutdown,
     /// The caller must obtain explicit confirmation before sending this command.
     Unpair(String),
@@ -218,6 +223,10 @@ pub enum Command {
 #[derive(Clone, Debug)]
 pub enum Event {
     Snapshot(Snapshot),
+    #[cfg(target_os = "linux")]
+    BluezBondRemoved(String),
+    #[cfg(target_os = "linux")]
+    NewBluezPairing(crate::direct_hci::BdAddr),
     Error(String),
     Notice(String),
 }
@@ -282,6 +291,11 @@ impl BluetoothService {
             #[cfg(target_os = "linux")]
             worker,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn command_sender(&self) -> Sender<Command> {
+        self.commands.clone()
     }
 
     pub fn send(&self, command: Command) -> Result<(), String> {

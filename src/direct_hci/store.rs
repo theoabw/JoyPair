@@ -41,6 +41,32 @@ impl KeyStore {
             .join(format!("keys_{}.bin", local_addr.filename_token()))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn adapter_store_paths() -> Result<Vec<PathBuf>, String> {
+        let directory = data_dir().join("direct-hci");
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("Couldn't read {}: {error}", directory.display())),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if !entry.file_type().map_err(|error| error.to_string())?.is_file() {
+                continue;
+            }
+            if entry.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix("keys_")
+                    .and_then(|name| name.strip_suffix(".bin"))
+                    .and_then(BdAddr::parse)
+                    .is_some()
+            }) {
+                paths.push(entry.path());
+            }
+        }
+        Ok(paths)
+    }
+
     pub fn load_for_adapter(local_addr: BdAddr) -> Result<Self, String> {
         let path = Self::path_for_adapter(local_addr);
         Self::load_from(&path)
@@ -132,11 +158,14 @@ impl KeyStore {
     }
 
     pub fn remove(&mut self, addr: BdAddr) -> Result<bool, String> {
-        let removed = self.entries.remove(&addr).is_some();
-        if removed {
-            self.save()?;
+        let Some(entry) = self.entries.remove(&addr) else {
+            return Ok(false);
+        };
+        if let Err(error) = self.save() {
+            self.entries.insert(addr, entry);
+            return Err(error);
         }
-        Ok(removed)
+        Ok(true)
     }
 }
 
@@ -305,6 +334,16 @@ mod tests {
         assert_eq!(entry.link_key, key);
         assert_eq!(entry.key_type, 0x04);
         assert_eq!(entry.kind, Some(ControllerKind::JoyConLeft));
+
+        let right = BdAddr::parse("02:AA:BB:CC:DD:02").unwrap();
+        store
+            .upsert(right, LinkKey([0x22; 16]), 0x04, Some(ControllerKind::JoyConRight))
+            .unwrap();
+        assert!(store.remove(left).unwrap());
+        assert!(!store.remove(left).unwrap());
+        let reloaded = KeyStore::load_from(&path).unwrap();
+        assert!(!reloaded.contains(left));
+        assert!(reloaded.contains(right));
 
         let _ = fs::remove_file(&path);
     }
