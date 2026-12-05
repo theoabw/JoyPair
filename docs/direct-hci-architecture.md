@@ -103,9 +103,10 @@ Binding an adapter to `WinUSB.sys` on Windows (or claiming `HCI_CHANNEL_USER` on
 | --- | --- | --- | --- |
 | ASUS USB-BT500 (`0B05:190E`, Realtek RTL8761B), Windows | Verified (4 Joy-Cons, ~350-460 ms wakes) | Verified | Tested (recommended) |
 | Built-in Realtek RTL8851BE (`0BDA:B850`), Windows | Verified (~1.5 s dual pair, fast wakes) | Verified (`RTBTCore` v2 `DriverStore` loader) | Tested |
+| Built-in Realtek (`0BDA:4853`), Linux (Arch + KDE Plasma 6 Wayland, BlueZ 5.88) | Verified (BlueZ `+ Pair Joy-Con`, `fast-connectable` normal-button wakes, `hid-nintendo` + `/dev/hidraw`, `/dev/uinput` Xbox 360, `/dev/uhid` DS4 + Motion Sensors) | Verified (`btusb`) | Tested (recommended on single-adapter Linux) |
+| ASUS USB-BT500 (`0B05:190E`), Linux (`HCI_CHANNEL_USER`) | Verified (one-click Polkit setup, zero-prompt reclaim across restarts, built-in `hci0` untouched) | Verified (`btusb`) | Tested (recommended on 2+ adapter Linux) |
 | Other Realtek USB (`0BDA:*`, TP-Link UB500) and ROM dongles (CSR8510 / Barrot), Windows | Supported | Supported (v1/v2 `.bin`/`.dat` or ROM) | Untested, expected to work |
 | Intel (`8087:*`), Broadcom (`0A5C:*`), MediaTek (`0E8D:*`), Windows | Expected to work | Cold-boot firmware upload not implemented yet | Experimental |
-| Linux (`HCI_CHANNEL_USER`) | Compiles cleanly (`btusb` loads firmware) | Compiles cleanly | Needs live test + `uinput` gamepad output |
 
 ## 7. CLI usage
 
@@ -124,11 +125,13 @@ Binding an adapter to `WinUSB.sys` on Windows (or claiming `HCI_CHANNEL_USER` on
 .\joypair-cli.exe direct run --virtual --sleep-on-exit
 ```
 
-On Linux, stop BlueZ on the target adapter and bring the interface down before opening `HCI_CHANNEL_USER` (requires `CAP_NET_ADMIN` or `sudo`):
+On Linux, JoyPair's GUI provides one-click Polkit setup (or use `joypair-cli` directly):
 
 ```sh
-sudo hciconfig hci0 down
-sudo ./joypair-cli direct run --pair --adapter hci0
+./joypair-cli direct adapters
+./joypair-cli direct bind --adapter 0B05:190E
+./joypair-cli direct run --pair --virtual --virtual-kind switch --sleep-on-exit
+./joypair-cli direct restore --adapter 0B05:190E
 ```
 
 ## 8. Output architecture: why ViGEmBus (Xbox 360 / DualShock 4) + DSU instead of native virtual Switch HID
@@ -151,16 +154,23 @@ Here are the options weighed before choosing the current design:
    - **Virtual DualShock 4 with Gyro (`DS4_REPORT_EX`, opt-in):** Uses the same ViGEmBus driver to submit extended 63-byte DS4 reports with monotonic 187.5 kHz timestamps and calibrated 6-axis gyro/accel (`src/input/ds4.rs`, `src/input/imu.rs`). Steam Input, SDL2/SDL3, Dolphin, Cemu, and Ryujinx all recognize it natively with working gyro. Keeping it opt-in with an explicit note about PlayStation prompts avoids confusing users who expect Xbox prompts.
    - **Cemuhook DSU motion server (`127.0.0.1:26760`, opt-in):** Pure-Rust UDP server (`src/input/dsu.rs`, zero extra dependencies) that streams calibrated 6-axis gyro and accel to Dolphin, Cemu, Ryujinx, Yuzu, and PCSX2. It works with or without ViGEmBus, lets users keep Xbox 360 prompts while still getting emulator gyro, and exposes separate L/R motion slots when Joy-Cons are unmerged.
    - **Rumble passthrough (`src/input/rumble.rs`):** Both Xbox 360 and DualShock 4 modes forward ViGEmBus 2-motor rumble (`large_motor`, `small_motor`) to the Joy-Cons as `OUTPUT 0x10` packets (mapping `large` to the `160 Hz` low band and `small` to the `320 Hz` high band). Because Xbox 360 and DualShock 4 only carry two 8-bit motor strengths rather than raw Switch frequency sweeps, fine Nintendo HD Rumble haptic textures cannot pass through ViGEmBus. Users who specifically need raw Switch HD Rumble waveforms on Windows can use Standard Windows Bluetooth mode instead.
-5. **Future Linux note:**
-   - Linux ships `/dev/uhid` directly in the kernel at zero cost and with no driver signing barrier, so a future Linux backend can bridge Direct HCI straight into native `057E:2006`/`2007` virtual Switch HID devices (including raw HD Rumble waveforms) for SteamOS and SDL.
+5. **Linux `/dev/uhid` & `/dev/uinput` backend (implemented in `src/input/uhid_linux.rs`, `src/input/uinput_linux.rs`, `src/input/linux.rs`):**
+   - Because Linux ships `/dev/uhid` and `/dev/uinput` directly in the kernel at zero cost with no driver-signing barrier, JoyPair on Linux implements:
+     - **Native Switch Joy-Con (`/dev/uhid`, default for Direct HCI):** Exposes authentic `057E:2006/2007/2009` Switch Bluetooth HID descriptors with bidirectional raw report passthrough (`0x21`/`0x30` IN, `0x01`/`0x10` OUT) so `hid-nintendo`, Steam Input, and SDL get native Joy-Con icons, gyro, and raw Nintendo HD Rumble waveforms.
+     - **DualShock 4 + Gyro (`/dev/uhid`):** Exposes `054C:09CC` USB HID with identity `0x02` IMU calibration, `0x12`/`0xA3` feature replies, and `0x05` rumble so `hid-playstation` binds with Motion Sensors & Touchpad.
+     - **Xbox 360 (`/dev/uinput`):** Exposes `045E:028E` with `EV_FF`/`FF_RUMBLE` passthrough.
+     - **Standard BlueZ Fast Page Scan (`HCI_CHANNEL_CONTROL`):** On single-adapter Linux PCs, JoyPair defaults to Standard Bluetooth (BlueZ) and uses the Linux Bluetooth Management API (`MGMT_OP_READ_INFO`, `MGMT_OP_SET_CONNECTABLE`, `MGMT_OP_SET_FAST_CONNECTABLE`) so sleeping Joy-Cons wake on a normal button press without taking over the user's only radio.
 
 ## 9. Current status
 
 - **Live-verified on Windows 11:**
   - `ASUS USB-BT500 (0B05:190E)`: in-app WinUSB bind and restore (~3 s, no reboot), 4 Joy-Cons paired, simultaneous normal-button wakes in ~350-460 ms, Switch-style P1/P2 LEDs, DPAPI key storage, ViGEmBus output, and built-in Windows Bluetooth preserved.
   - `Realtek RTL8851BE (0BDA:B850)`: in-app WinUSB bind (~6.7 s) and restore, cold-boot `"RTBTCore"` v2 firmware upload from `DriverStore` (56,677 bytes), dual-Joy-Con pairing (~1.5 s), and normal-button wakes (~197-214 ms).
-  - 97/97 automated tests passing (including IMU calibration, `DS4_REPORT_EX` encoding, and DSU UDP loopback); 0 panicking `.unwrap()` calls in library/GUI production code.
+- **Live-verified on Linux (Arch Linux, kernel `7.3.6-arch1-2`, KDE Plasma 6 Wayland, BlueZ 5.88):**
+  - Native Wayland GPUI rendering, KDE dark/light theme sync, XDG paths & desktop icon, single-instance lock, and pure-Rust KDE `StatusNotifierItem` system tray.
+  - Built-in Realtek (`0BDA:4853`) in Standard Bluetooth (BlueZ) mode: 60-second `+ Pair Joy-Con` auto-pairing (`Bonded`, `Trusted`, `WakeAllowed`, `Connectable`), `fast-connectable` (Interlaced Fast Page Scan) normal-button wakes, one-click Disconnect, `/dev/hidraw` `uaccess` udev rules + live `0x30` input/IMU preview, `/dev/uinput` Xbox 360, `/dev/uhid` DualShock 4 + `hid-playstation` Motion Sensors, and Cemuhook DSU.
+  - External `ASUS USB-BT500 (0B05:190E)` in Direct HCI mode: automatic 2-adapter detection & recommendation, one-click Polkit setup (`setcap cap_net_admin=ep` + `70-joypair.rules` + `joypair.conf`), zero-prompt reclaim across restarts, and built-in `hci0` untouched on BlueZ.
+  - 103/103 automated tests passing; 0 compiler/clippy warnings.
 - **Not yet done:**
-  - Native Linux live testing and `/dev/uhid` (or `uinput`) virtual controller output.
   - Cold-boot Windows `DriverStore` firmware loaders for Intel (`0x8087`), Broadcom (`0x0A5C`), and MediaTek (`0x0E8D`).
-  - Switch-specific HD Rumble haptic textures (standard 2-motor rumble passthrough is implemented), SPI stick calibration, and custom key remapping.
+  - SPI stick calibration and custom key remapping (Windows ViGEmBus also remains 2-motor rumble; raw HD Rumble waveforms pass through on Linux `/dev/uhid` Native Joy-Con and BlueZ `hid-nintendo`).

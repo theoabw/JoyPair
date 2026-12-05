@@ -1,20 +1,27 @@
 //! Opt-in controller input monitoring and virtual gamepad output.
 //!
-//! HID access is available on Windows. The report parser and the gamepad
-//! mapping are platform-neutral and unit-tested on every host.
+//! Supported on Windows (Win32 HID + ViGEmBus + DSU) and Linux (`/dev/hidraw` +
+//! `/dev/uhid` native Switch & DS4 + `/dev/uinput` Xbox 360 + DSU). The report
+//! parser and gamepad mapping are platform-neutral and unit-tested on every host.
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub mod ds4;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub mod dsu;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub mod imu;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod mapping;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod protocol;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub mod rumble;
+#[cfg(target_os = "linux")]
+pub mod uhid_linux;
+#[cfg(target_os = "linux")]
+pub mod uinput_linux;
 #[cfg(windows)]
 mod windows;
 
@@ -68,7 +75,7 @@ impl Default for InputSettings {
         Self {
             monitoring: false,
             virtual_gamepad: false,
-            virtual_gamepad_kind: VirtualGamepadKind::Xbox360,
+            virtual_gamepad_kind: VirtualGamepadKind::default(),
             dsu_server: false,
             merge_joycons: true,
             swap_ab_xy: false,
@@ -171,7 +178,18 @@ impl InputService {
                 snapshot.error = Some(format!("Couldn't start input monitoring: {error}"));
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let shared = snapshot.clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name("joypair-input".into())
+                .spawn(move || linux::run(shared, command_rx, settings))
+                && let Ok(mut snapshot) = snapshot.lock()
+            {
+                snapshot.error = Some(format!("Couldn't start input monitoring: {error}"));
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             drop(command_rx);
             if let Ok(mut snapshot) = snapshot.lock() {
@@ -222,11 +240,13 @@ pub fn apply_parsed_report(input: &mut ControllerInput, parsed: ParsedReport) {
     }
 }
 
-/// Reusable virtual gamepad sink (ViGEmBus Xbox 360 on Windows; no-op stub on
-/// non-Windows until Linux `uinput` output is added).
+/// Reusable virtual gamepad sink (ViGEmBus + DSU on Windows; `/dev/uhid`
+/// native Switch & DS4 + `/dev/uinput` Xbox 360 + DSU on Linux).
 pub struct VirtualGamepadSink {
     #[cfg(windows)]
     inner: windows::VirtualPads,
+    #[cfg(target_os = "linux")]
+    inner: linux::VirtualPads,
 }
 
 impl VirtualGamepadSink {
@@ -234,59 +254,97 @@ impl VirtualGamepadSink {
         Self {
             #[cfg(windows)]
             inner: windows::VirtualPads::new(),
+            #[cfg(target_os = "linux")]
+            inner: linux::VirtualPads::new(),
         }
     }
 
     pub fn driver_available(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.inner.driver_available
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             false
         }
     }
 
     pub fn error(&self) -> Option<String> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.inner.error()
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
-            Some("Virtual gamepad output is currently Windows (ViGEmBus) only.".into())
+            Some("Virtual gamepad output is supported on Windows and Linux.".into())
         }
     }
 
     pub fn outputs(&self) -> Vec<GamepadOutput> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.inner.outputs()
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             Vec::new()
         }
     }
 
     pub fn dsu_status(&self) -> Option<String> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.inner.dsu_status()
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             None
         }
     }
 
     pub fn take_rumble_updates(&mut self) -> Vec<(String, RumbleMotors)> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.inner.take_rumble_updates()
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Forward a raw inbound Joy-Con HID Interrupt report (`0x21`/`0x30`/`0x3F`,
+    /// without `0xA1`) into Linux `/dev/uhid` when `SwitchNative` mode is active.
+    pub fn push_raw_hid_report(
+        &mut self,
+        enabled: bool,
+        kind_setting: VirtualGamepadKind,
+        key: &str,
+        controller_kind: ControllerKind,
+        uniq: &str,
+        report: &[u8],
+    ) {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner
+                .push_raw_hid_report(enabled, kind_setting, key, controller_kind, uniq, report);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (enabled, kind_setting, key, controller_kind, uniq, report);
+        }
+    }
+
+    /// Drain raw HID OUTPUT reports (`0x01` subcommands, `0x10` raw Nintendo HD
+    /// Rumble waveforms) sent by Linux `hid-nintendo`, Steam Input, or SDL to
+    /// our `/dev/uhid` Switch devices.
+    pub fn take_raw_hid_outputs(&mut self) -> Vec<(String, Vec<u8>)> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.take_raw_hid_outputs()
+        }
+        #[cfg(not(target_os = "linux"))]
         {
             Vec::new()
         }
@@ -298,11 +356,11 @@ impl VirtualGamepadSink {
         settings: &InputSettings,
         controllers: &[ControllerInput],
     ) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.inner.sync(enabled, settings, controllers);
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (enabled, settings, controllers);
         }

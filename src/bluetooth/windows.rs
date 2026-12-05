@@ -583,6 +583,8 @@ impl Worker {
             auto_pair_any: self.auto_repair.auto_pair_any(),
             auto_repair_phase: self.auto_repair.phase().clone(),
             busy: self.pending.as_ref().map(|pending| pending.id.clone()),
+            pairing_seconds_left: None,
+            bluez_fast_connectable: None,
         }));
     }
 
@@ -733,13 +735,14 @@ impl Worker {
 
     fn command(&mut self, command: Command) {
         match command {
-            Command::Scan => {
+            Command::Scan | Command::BeginPairingWindow(_) => {
                 self.wants_discovery = true;
                 self.radios.refresh();
                 // Discovery is read-only and can still expose saved pairings
                 // while the Bluetooth radio is off or its state is unknown.
                 self.start_watchers();
             }
+            Command::CancelPairingWindow => {}
             Command::SetAutoRepair(enabled) => {
                 self.auto_repair.set_enabled(enabled);
                 self.notice(if enabled { "Automatic unpairing enabled. A paired Joy-Con that Windows reports disconnected loses its Windows pairing immediately." } else { "Automatic unpairing disabled. Any already-started Windows operation will still finish." });
@@ -771,6 +774,11 @@ impl Worker {
                 let observations = self.auto_observations();
                 self.auto_repair.protect(&id, &observations);
                 self.begin(id, Action::Pair, None);
+            }
+            Command::Disconnect(_) => {
+                let _ = self.events.send(Event::Notice(
+                    "Windows does not expose a supported Classic HID disconnect API.".into(),
+                ));
             }
             Command::Unpair(id) => {
                 if self.pending.is_none() {

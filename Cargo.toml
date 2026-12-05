@@ -3,7 +3,7 @@ name = "joypair"
 version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
-description = "A small Windows 11 Joy-Con Bluetooth pairing utility with a GPUI interface"
+description = "Fast normal-button wake, pairing, and virtual gamepad utility for Nintendo Switch controllers"
 license = "MIT"
 default-run = "joypair"
 
@@ -20,14 +20,19 @@ embed-resource = "3"
 
 [dependencies]
 # The window is drawn with GPUI, the GPU-accelerated framework behind Zed and
-# Discord's native Rust client. X11 keeps the Linux design preview buildable;
-# the Windows backend never uses it.
-gpui = { version = "0.2.2", default-features = false, features = ["x11", "windows-manifest"] }
+# Discord's native Rust client. Wayland + X11 enable native Linux desktops
+# (including KDE Plasma Wayland); the Windows backend ignores them.
+gpui = { version = "0.2.2", default-features = false, features = ["wayland", "x11", "font-kit", "windows-manifest"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std"] }
 # gpui_http_client -> zed-async-tar -> xattr 0.2.3 references libc::ENOATTR,
 # which libc removed in 0.2.191. Pin the newest libc that still has it.
 libc = "=0.2.180"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Pure-Rust D-Bus client/server (already in the dependency tree via GPUI's
+# ashpd) used for BlueZ Standard Bluetooth mode and KDE StatusNotifierItem tray.
+zbus = { version = "5", default-features = false, features = ["blocking-api"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

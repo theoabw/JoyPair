@@ -434,7 +434,10 @@ impl HciHost {
             || !self.pairing_enabled
             || self.inquiry_active
             || !self.connecting_addrs.is_empty()
-            || self.connections.values().any(|c| c.has_pending_setup())
+            || self
+                .connections
+                .values()
+                .any(|c| !c.hid_ready || c.has_pending_setup())
         {
             return Ok(());
         }
@@ -1116,10 +1119,11 @@ impl HciHost {
         transport: &mut dyn HciTransport,
         handle: u16,
     ) -> Result<(), String> {
-        if let Some(conn) = self.connections.get_mut(&handle) {
-            if conn.control.is_open() && conn.ctrl_opened_at.is_none() {
-                conn.ctrl_opened_at = Some(Instant::now());
-            }
+        if let Some(conn) = self.connections.get_mut(&handle)
+            && conn.control.is_open()
+            && conn.ctrl_opened_at.is_none()
+        {
+            conn.ctrl_opened_at = Some(Instant::now());
         }
 
         // For outgoing pairing connections, once HID-Control is open, open HID-Interrupt.
@@ -1184,6 +1188,37 @@ impl HciHost {
         let pkt_num = conn.packet_num;
         conn.packet_num = (conn.packet_num + 1) & 0x0F;
         let payload = l2cap::build_joycon_rumble(pkt_num, rumble);
+        let frame = l2cap::wrap_l2cap(conn.interrupt.remote_cid, &payload);
+        transport.send_acl(conn.handle, 0x00, &frame)
+    }
+
+    /// Forward a raw HID Interrupt OUTPUT report (without the `0xA2` Bluetooth
+    /// HID transaction header) straight to the Joy-Con over L2CAP `PSM 0x0013`.
+    /// Used on Linux `/dev/uhid` so `hid-nintendo`, Steam Input, and SDL can
+    /// send raw SPI reads, LEDs, and native Nintendo HD Rumble waveforms.
+    pub fn send_raw_hid_output(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        addr: BdAddr,
+        report: &[u8],
+    ) -> Result<(), String> {
+        if report.is_empty() {
+            return Ok(());
+        }
+        let Some(conn) = self
+            .connections
+            .values_mut()
+            .find(|c| c.addr == addr && c.hid_ready && c.interrupt.remote_cid != 0)
+        else {
+            return Ok(());
+        };
+        let mut payload = Vec::with_capacity(1 + report.len());
+        payload.push(0xA2); // Bluetooth HID DATA | OUTPUT
+        payload.extend_from_slice(report);
+        // Keep JoyPair's packet counter loosely synced with external senders.
+        if matches!(report[0], 0x01 | 0x10) && report.len() >= 2 {
+            conn.packet_num = (report[1].wrapping_add(1)) & 0x0F;
+        }
         let frame = l2cap::wrap_l2cap(conn.interrupt.remote_cid, &payload);
         transport.send_acl(conn.handle, 0x00, &frame)
     }
@@ -1290,16 +1325,23 @@ impl HciHost {
         if cid != conn.interrupt.local_cid {
             return Ok(());
         }
-        let Some(parsed) = l2cap::parse_joycon_hid_packet(conn.kind, data) else {
-            return Ok(());
+        let raw_report = if data.first() == Some(&0xA1) {
+            &data[1..]
+        } else {
+            data
         };
+        let conn_addr = conn.addr;
+        let conn_kind = conn.kind;
+        let forward_raw = conn.kind_confirmed && !conn.has_pending_setup() && !raw_report.is_empty();
+
+        let parsed = l2cap::parse_joycon_hid_packet(conn_kind, data);
         match parsed {
-            JoyConHidPacket::SubcmdReply { ack, subcmd, data } => {
-                if conn
+            Some(JoyConHidPacket::SubcmdReply { ack, subcmd, data }) => {
+                let was_ours = conn
                     .inflight_subcmd
                     .as_ref()
-                    .is_some_and(|(inflight_id, ..)| *inflight_id == subcmd)
-                {
+                    .is_some_and(|(inflight_id, ..)| *inflight_id == subcmd);
+                if was_ours {
                     conn.inflight_subcmd = None;
                     conn.last_ack_at = Some(Instant::now());
                 }
@@ -1307,35 +1349,37 @@ impl HciHost {
                     && let Some(detected) = l2cap::kind_from_device_info_reply(&data)
                 {
                     let addr = conn.addr;
+                    let first_confirm = !conn.kind_confirmed || conn.kind != detected;
                     conn.kind = detected;
                     conn.kind_confirmed = true;
                     let _ = self.store.set_kind(addr, detected);
-                    let new_led = self.compute_player_led(handle, detected);
-                    if let Some(conn) = self.connections.get_mut(&handle) {
-                        conn.player_led = new_led;
-                        // Update any queued player-LED subcommand (0x30) with the confirmed LED mask.
-                        for (queued_id, queued_args) in &mut conn.setup_queue {
-                            if *queued_id == 0x30 {
-                                *queued_args = vec![new_led];
+                    if first_confirm {
+                        let new_led = self.compute_player_led(handle, detected);
+                        if let Some(conn) = self.connections.get_mut(&handle) {
+                            conn.player_led = new_led;
+                            for (queued_id, queued_args) in &mut conn.setup_queue {
+                                if *queued_id == 0x30 {
+                                    *queued_args = vec![new_led];
+                                }
                             }
                         }
+                        self.events.push_back(DirectHciEvent::ControllerIdentified {
+                            addr,
+                            kind: detected,
+                        });
+                        self.events.push_back(DirectHciEvent::Log(format!(
+                            "Identified {} at {addr} (ack=0x{ack:02X})",
+                            detected.label()
+                        )));
                     }
-                    self.events.push_back(DirectHciEvent::ControllerIdentified {
-                        addr,
-                        kind: detected,
-                    });
-                    self.events.push_back(DirectHciEvent::Log(format!(
-                        "Identified {} at {addr} (ack=0x{ack:02X})",
-                        detected.label()
-                    )));
-                } else if subcmd == 0x30 {
+                } else if was_ours && subcmd == 0x30 {
                     self.events.push_back(DirectHciEvent::Log(format!(
                         "Player LED set (0x{:02X}, ack=0x{ack:02X}) for {} ({})",
                         conn.player_led,
                         conn.kind.label(),
                         conn.addr
                     )));
-                } else if subcmd == 0x08 {
+                } else if was_ours && subcmd == 0x08 {
                     self.events.push_back(DirectHciEvent::Log(format!(
                         "Setup complete (Fast Connect enabled, ack=0x{ack:02X}) for {} ({})",
                         conn.kind.label(),
@@ -1343,13 +1387,27 @@ impl HciHost {
                     )));
                 }
             }
-            JoyConHidPacket::StandardInput(report) => {
+            Some(JoyConHidPacket::StandardInput(report)) => {
                 self.events.push_back(DirectHciEvent::InputReport {
-                    addr: conn.addr,
-                    kind: conn.kind,
+                    addr: conn_addr,
+                    kind: conn_kind,
                     report,
                 });
             }
+            None => {}
+        }
+
+        if forward_raw {
+            let final_kind = self
+                .connections
+                .get(&handle)
+                .map(|c| c.kind)
+                .unwrap_or(conn_kind);
+            self.events.push_back(DirectHciEvent::RawHidReport {
+                addr: conn_addr,
+                kind: final_kind,
+                report: raw_report.to_vec(),
+            });
         }
         Ok(())
     }

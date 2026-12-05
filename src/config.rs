@@ -71,14 +71,31 @@ impl ThemePreference {
     }
 }
 
-/// Which virtual controller model to expose through ViGEmBus.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// Which virtual controller model to expose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VirtualGamepadKind {
-    /// Standard Xbox 360 (XInput) controller for broad Windows game support.
-    #[default]
+    /// Standard Xbox 360 controller (ViGEmBus on Windows, `/dev/uinput` on Linux).
     Xbox360,
-    /// Sony DualShock 4 with extended 6-axis gyro/accel reports for Steam Input and emulators.
+    /// Sony DualShock 4 with 6-axis gyro/accel (ViGEmBus on Windows, `/dev/uhid` on Linux).
     DualShock4,
+    /// Authentic Nintendo Switch Joy-Con / Pro Controller HID passthrough via Linux
+    /// `/dev/uhid` (real Steam/SDL Joy-Con detection, native gyro, and raw HD Rumble).
+    SwitchNative,
+}
+
+// Default differs by platform (SwitchNative on Linux, Xbox360 on Windows).
+#[allow(clippy::derivable_impls)]
+impl Default for VirtualGamepadKind {
+    fn default() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::SwitchNative
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::Xbox360
+        }
+    }
 }
 
 impl VirtualGamepadKind {
@@ -86,6 +103,7 @@ impl VirtualGamepadKind {
         match self {
             Self::Xbox360 => "xbox360",
             Self::DualShock4 => "ds4",
+            Self::SwitchNative => "switch_native",
         }
     }
 
@@ -93,6 +111,7 @@ impl VirtualGamepadKind {
         match value.trim().to_ascii_lowercase().as_str() {
             "xbox360" | "xbox" | "x360" | "xinput" => Some(Self::Xbox360),
             "ds4" | "dualshock4" | "ps4" => Some(Self::DualShock4),
+            "switch_native" | "switch" | "native" | "uhid" | "joycon" => Some(Self::SwitchNative),
             _ => None,
         }
     }
@@ -101,6 +120,7 @@ impl VirtualGamepadKind {
         match self {
             Self::Xbox360 => "Xbox 360",
             Self::DualShock4 => "DualShock 4 (Gyro)",
+            Self::SwitchNative => "Native Joy-Con (UHID)",
         }
     }
 }
@@ -132,6 +152,9 @@ pub struct Config {
     pub swap_ab_xy: bool,
     /// Put connected Direct HCI controllers to sleep (`0x06 0x00`) when stopping Direct HCI.
     pub direct_hci_sleep_on_stop: bool,
+    /// Remembered Direct HCI adapter identifier (`VID:PID` or adapter ID, e.g. `0B05:190E`)
+    /// so Linux can reclaim the user's chosen dongle automatically across launches & reboots.
+    pub direct_hci_adapter: Option<String>,
     /// Start JoyPair minimized in the tray at OS login.
     pub start_with_windows: bool,
     /// Hide to the system tray instead of quitting when closing the window in Direct HCI mode.
@@ -147,23 +170,40 @@ impl Default for Config {
             auto_pair_any: false,
             input_monitoring: false,
             virtual_gamepad: false,
-            virtual_gamepad_kind: VirtualGamepadKind::Xbox360,
+            virtual_gamepad_kind: VirtualGamepadKind::default(),
             dsu_server: false,
             merge_joycons: true,
             swap_ab_xy: false,
             direct_hci_sleep_on_stop: true,
+            direct_hci_adapter: None,
             start_with_windows: false,
             minimize_to_tray: true,
         }
     }
 }
 
-/// Directory used for logs and settings, matching the diagnostic log location.
+/// Directory used for logs, settings, and Direct HCI link keys.
+///
+/// - Windows: `%LOCALAPPDATA%\JoyPair`
+/// - Linux/Unix: `$XDG_DATA_HOME/joypair` or `$HOME/.local/share/joypair`
+///   (honors `LOCALAPPDATA` first if explicitly set, e.g. in test sandboxes).
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
-        .join("JoyPair")
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return PathBuf::from(local).join("JoyPair");
+    }
+    #[cfg(unix)]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("joypair");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("joypair");
+        }
+    }
+    std::env::current_dir().unwrap_or_default().join("JoyPair")
 }
 
 fn config_path() -> PathBuf {
@@ -192,7 +232,7 @@ impl Config {
                 .map_err(|error| format!("Couldn't create settings folder: {error}"))?;
         }
         let text = format!(
-            "mode={}\ntheme={}\nauto_repair={}\nauto_pair_any={}\ninput_monitoring={}\nvirtual_gamepad={}\nvirtual_gamepad_kind={}\ndsu_server={}\nmerge_joycons={}\nswap_ab_xy={}\ndirect_hci_sleep_on_stop={}\nstart_with_windows={}\nminimize_to_tray={}\n",
+            "mode={}\ntheme={}\nauto_repair={}\nauto_pair_any={}\ninput_monitoring={}\nvirtual_gamepad={}\nvirtual_gamepad_kind={}\ndsu_server={}\nmerge_joycons={}\nswap_ab_xy={}\ndirect_hci_sleep_on_stop={}\ndirect_hci_adapter={}\nstart_with_windows={}\nminimize_to_tray={}\n",
             self.mode.as_str(),
             self.theme.as_str(),
             self.auto_repair,
@@ -204,6 +244,7 @@ impl Config {
             self.merge_joycons,
             self.swap_ab_xy,
             self.direct_hci_sleep_on_stop,
+            self.direct_hci_adapter.as_deref().unwrap_or(""),
             self.start_with_windows,
             self.minimize_to_tray
         );
@@ -279,6 +320,13 @@ impl Config {
                         config.direct_hci_sleep_on_stop = parsed;
                     }
                 }
+                "direct_hci_adapter" => {
+                    config.direct_hci_adapter = if value.is_empty() {
+                        None
+                    } else {
+                        Some(value.to_string())
+                    };
+                }
                 "start_with_windows" => {
                     if let Some(parsed) = parse_bool(value) {
                         config.start_with_windows = parsed;
@@ -319,7 +367,11 @@ mod tests {
         assert!(!config.auto_pair_any);
         assert!(!config.input_monitoring);
         assert!(!config.virtual_gamepad);
-        assert_eq!(config.virtual_gamepad_kind, VirtualGamepadKind::Xbox360);
+        assert_eq!(config.virtual_gamepad_kind, VirtualGamepadKind::default());
+        assert_eq!(
+            VirtualGamepadKind::parse("switch_native"),
+            Some(VirtualGamepadKind::SwitchNative)
+        );
         assert!(!config.dsu_server);
         assert!(config.merge_joycons);
         assert!(!config.swap_ab_xy);
@@ -371,6 +423,7 @@ mod tests {
             merge_joycons: false,
             swap_ab_xy: true,
             direct_hci_sleep_on_stop: false,
+            direct_hci_adapter: Some("0B05:190E".into()),
             start_with_windows: true,
             minimize_to_tray: false,
         };

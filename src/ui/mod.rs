@@ -6,6 +6,9 @@ mod settings;
 mod theme;
 #[cfg(windows)]
 mod tray;
+#[cfg(target_os = "linux")]
+#[path = "tray_linux.rs"]
+mod tray;
 
 use std::{
     cell::RefCell,
@@ -59,8 +62,14 @@ use crate::input::{
     ControllerInput, ControllerKind, InputService, InputSettings, InputSnapshot, Stick,
 };
 
+#[cfg(target_os = "linux")]
+const CONNECTION_REASON: &str = "Standard Bluetooth mode has no supported call that forces a sleeping Joy-Con to wake. A paired controller reconnects only when BlueZ accepts the controller's own bonded connection. JoyPair doesn't fake a connection or claim that pressing a button will fix it.";
+#[cfg(not(target_os = "linux"))]
 const CONNECTION_REASON: &str = "Windows has no supported call that forces a Classic HID reconnect. A paired controller reconnects only when Windows accepts the controller's own connection, and some Bluetooth adapters fail at that step. JoyPair doesn't fake a connection or claim that pressing a button will fix it.";
 
+#[cfg(target_os = "linux")]
+const RECONNECT_HINT: &str = "BlueZ hasn't re-established this link yet. If a paired Joy-Con fails to reconnect or wasn't bonded, remove it and pair again (or use Instant Wake Mode with a dedicated USB dongle).";
+#[cfg(not(target_os = "linux"))]
 const RECONNECT_HINT: &str = "Windows hasn't re-established this link. Some Bluetooth adapters can't reconnect a paired controller, so it has to be paired again. With immediate unpairing on, JoyPair handles that for you.";
 
 /// Launch the native GPUI window on the calling main thread.
@@ -72,6 +81,9 @@ pub fn run() -> Result<(), String> {
 /// Launch the native GPUI window, optionally starting hidden in the tray
 /// (`--minimized`) when launched at OS login.
 pub fn run_with_options(start_minimized: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    crate::startup::ensure_linux_desktop_icon(APP_LOGO_DARK_PNG);
+
     let auto_scan = auto_scan_enabled(std::env::var("JOYPAIR_AUTO_SCAN").ok().as_deref());
     let preview_mode = preview_enabled(std::env::var("JOYPAIR_PREVIEW").ok().as_deref());
     let startup_error = Rc::new(RefCell::new(None::<String>));
@@ -85,6 +97,7 @@ pub fn run_with_options(start_minimized: bool) -> Result<(), String> {
                 title: Some("JoyPair".into()),
                 ..Default::default()
             }),
+            app_id: Some("joypair".into()),
             ..Default::default()
         };
         let mut hide_on_launch = false;
@@ -92,10 +105,18 @@ pub fn run_with_options(start_minimized: bool) -> Result<(), String> {
             let entity = cx.new(|cx| PairingApp::new(cx, auto_scan, preview_mode));
             hide_on_launch = start_minimized && entity.read(cx).should_hide_to_tray();
             let close_entity = entity.clone();
-            window.on_window_should_close(cx, move |_window, cx| {
+            window.on_window_should_close(cx, move |window, cx| {
                 let should_hide = close_entity.read(cx).should_hide_to_tray();
                 if should_hide {
-                    hide_joypair_window();
+                    #[cfg(windows)]
+                    {
+                        let _ = window;
+                        hide_joypair_window();
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        window.minimize_window();
+                    }
                     false
                 } else {
                     true
@@ -103,11 +124,20 @@ pub fn run_with_options(start_minimized: bool) -> Result<(), String> {
             });
             entity
         }) {
-            Ok(_) => {
+            Ok(window_handle) => {
                 if hide_on_launch {
+                    #[cfg(windows)]
                     hide_joypair_window();
+                    #[cfg(target_os = "linux")]
+                    let _ = window_handle.update(cx, |_, window, _| {
+                        window.minimize_window();
+                    });
                 } else {
+                    #[cfg(windows)]
                     show_joypair_window();
+                    let _ = window_handle.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
                     cx.activate(true);
                 }
             }
@@ -137,7 +167,7 @@ fn hide_joypair_window() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn hide_joypair_window() {}
 
 #[cfg(windows)]
@@ -154,7 +184,7 @@ fn show_joypair_window() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn show_joypair_window() {}
 
 #[cfg(windows)]
@@ -280,7 +310,7 @@ struct PairingApp {
     direct_log_open: bool,
     expanded_input_cards: std::collections::HashSet<String>,
     quitting: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     tray: Option<tray::Tray>,
 }
 
@@ -299,9 +329,9 @@ impl Drop for PairingApp {
 
 impl PairingApp {
     fn should_hide_to_tray(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let has_tray = self.tray.is_some();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let has_tray = false;
 
         !self.quitting
@@ -346,16 +376,16 @@ impl PairingApp {
             direct_log_open: false,
             expanded_input_cards: std::collections::HashSet::new(),
             quitting: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             tray: None,
         };
-        #[cfg(windows)]
-        match tray::Tray::new() {
-            Ok(tray) => app.tray = Some(tray),
-            Err(error) => {
-                app.state.error = Some(format!(
-                    "The tray icon could not start: {error}. The window still works; use its close button to quit."
-                ))
+        #[cfg(any(windows, target_os = "linux"))]
+        if !preview_mode {
+            match tray::Tray::new() {
+                Ok(tray) => app.tray = Some(tray),
+                Err(error) => {
+                    tracing::warn!(%error, "Tray icon unavailable");
+                }
             }
         }
         if preview_mode {
@@ -373,6 +403,17 @@ impl PairingApp {
                 if this
                     .update(cx, |this, cx| {
                         this.poll();
+                        #[cfg(target_os = "linux")]
+                        if this.direct_hci_snapshot.needs_relaunch && !this.quitting {
+                            this.quitting = true;
+                            if let Ok(exe) = std::env::current_exe() {
+                                let _ = std::process::Command::new(exe)
+                                    .arg("--relaunch")
+                                    .spawn();
+                            }
+                            cx.quit();
+                            return;
+                        }
                         this.poll_tray(cx);
                         cx.notify();
                     })
@@ -385,14 +426,20 @@ impl PairingApp {
         app
     }
 
-    #[cfg_attr(not(windows), allow(unused_variables))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
     fn poll_tray(&mut self, cx: &mut Context<Self>) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(tray) = &self.tray {
             for action in tray.poll() {
                 match action {
                     tray::Action::Show => {
+                        #[cfg(windows)]
                         show_joypair_window();
+                        for handle in cx.windows() {
+                            let _ = handle.update(cx, |_, window, _| {
+                                window.activate_window();
+                            });
+                        }
                         cx.activate(true);
                     }
                     tray::Action::Quit => {
@@ -463,7 +510,11 @@ impl PairingApp {
             self.state.apply(event);
         }
         self.input_snapshot = self.input.snapshot();
+        let was_driver_busy = self.direct_hci_snapshot.driver_busy;
         self.direct_hci_snapshot = self.direct_hci.snapshot();
+        if was_driver_busy && !self.direct_hci_snapshot.driver_busy {
+            self.input.rescan();
+        }
         if self.state.supported() && !self.settings.initial_sent {
             self.settings.initial_sent = true;
             // Both modes default to off in the worker. Only send an enabled
@@ -618,15 +669,61 @@ impl PairingApp {
 
     fn header(&self, cx: &mut Context<Self>) -> Div {
         let snapshot = self.state.snapshot.as_ref();
+        let pairing_secs = snapshot.and_then(|s| s.pairing_seconds_left);
         let (heading, color) = match snapshot {
-            None => ("Checking Bluetooth...", theme::palette().yellow),
-            Some(snapshot) if !snapshot.supported => ("Windows required", theme::palette().yellow),
-            Some(snapshot) if !matches!(snapshot.adapter, AdapterState::On) => {
-                (radio_heading(&snapshot.adapter), theme::palette().yellow)
+            None => ("Checking Bluetooth...".into(), theme::palette().yellow),
+            Some(snapshot) if !snapshot.supported => {
+                ("Unsupported platform".into(), theme::palette().yellow)
             }
-            Some(_) => ("Bluetooth is on", theme::palette().green),
+            Some(snapshot) if !matches!(snapshot.adapter, AdapterState::On) => (
+                radio_heading(&snapshot.adapter).into(),
+                theme::palette().yellow,
+            ),
+            Some(_) if pairing_secs.is_some() => (
+                format!(
+                    "Pairing — hold SYNC on your Joy-Con ({}s)",
+                    pairing_secs.unwrap_or(0)
+                ),
+                theme::palette().accent,
+            ),
+            Some(_) => ("Bluetooth is on".into(), theme::palette().green),
         };
         let scan_enabled = self.scan_enabled();
+        let controls_enabled = self.controls_enabled();
+        let mut actions = div().flex().items_center().gap_2();
+        if cfg!(target_os = "linux") {
+            if let Some(secs) = pairing_secs {
+                actions = actions.child(theme::button(
+                    "bt-cancel-pair",
+                    format!("Done pairing ({secs}s)"),
+                    true,
+                    theme::Tone::Secondary,
+                    cx.listener(|this, _, _, cx| {
+                        this.submit(Command::CancelPairingWindow, cx);
+                    }),
+                ));
+            } else {
+                actions = actions.child(theme::button(
+                    "bt-pair-new",
+                    "+ Pair Joy-Con",
+                    controls_enabled,
+                    theme::Tone::Primary,
+                    cx.listener(|this, _, _, cx| {
+                        this.submit(Command::BeginPairingWindow(60), cx);
+                    }),
+                ));
+            }
+        } else {
+            actions = actions.child(theme::button(
+                "scan",
+                "Scan",
+                scan_enabled,
+                theme::Tone::Primary,
+                cx.listener(|this, _, _, cx| {
+                    this.submit(Command::Scan, cx);
+                }),
+            ));
+        }
         div()
             .flex()
             .items_center()
@@ -656,15 +753,7 @@ impl PairingApp {
                             .child(div().text_sm().text_color(rgb(theme::palette().muted)).child(heading)),
                     ),
             )
-            .child(theme::button(
-                "scan",
-                "Scan",
-                scan_enabled,
-                theme::Tone::Primary,
-                cx.listener(|this, _, _, cx| {
-                    this.submit(Command::Scan, cx);
-                }),
-            ))
+            .child(actions)
     }
 
     fn nav_item(
@@ -874,6 +963,17 @@ impl PairingApp {
             }
         } else if scanning {
             "Working..."
+        } else if cfg!(target_os = "linux") {
+            if self
+                .state
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.bluez_fast_connectable == Some(true))
+            {
+                "BlueZ · Fast Wake"
+            } else {
+                "Linux BlueZ"
+            }
         } else {
             "Windows Bluetooth"
         };
@@ -1007,9 +1107,11 @@ impl PairingApp {
             Some(snapshot) => {
                 if !matches!(snapshot.adapter, AdapterState::On) {
                     let detail = match &snapshot.adapter {
-                        AdapterState::Unknown(detail) => {
-                            Some(format!("Windows radio query: {detail}"))
-                        }
+                        AdapterState::Unknown(detail) => Some(if cfg!(target_os = "linux") {
+                            format!("BlueZ radio query: {detail}")
+                        } else {
+                            format!("Windows radio query: {detail}")
+                        }),
                         _ => None,
                     };
                     let mut banner = theme::card()
@@ -1034,9 +1136,39 @@ impl PairingApp {
                     body.push(banner.into_any_element());
                 }
 
-                if snapshot.scanning || snapshot.busy.is_some() || self.submitted {
+                if let Some(secs) = snapshot.pairing_seconds_left {
+                    body.push(
+                        theme::card()
+                            .border_color(rgb(theme::palette().accent))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("Pairing new Joy-Con"),
+                                    )
+                                    .child(theme::badge(
+                                        format!("{secs}s left"),
+                                        theme::palette().accent,
+                                    )),
+                            )
+                            .child(theme::muted(
+                                "Hold the small SYNC button on the Joy-Con's rail until its lights cycle. JoyPair will automatically pair, bond, and connect any Joy-Con it finds.",
+                            ))
+                            .into_any_element(),
+                    );
+                } else if snapshot.scanning || snapshot.busy.is_some() || self.submitted {
                     let message = if snapshot.busy.is_some() {
-                        "Updating a controller. Follow any Windows consent prompt."
+                        if cfg!(target_os = "linux") {
+                            "Updating controller via BlueZ..."
+                        } else {
+                            "Updating a controller. Follow any Windows consent prompt."
+                        }
                     } else if snapshot.scanning {
                         "Looking for nearby Joy-Cons..."
                     } else {
@@ -1148,45 +1280,155 @@ impl PairingApp {
                         .into_any_element(),
                 );
             }
+        } else if cfg!(target_os = "linux")
+            && self.input_snapshot.monitoring
+            && let Some(err) = self
+                .input_snapshot
+                .error
+                .as_deref()
+                .filter(|e| e.contains("hidraw"))
+        {
+            let busy = self.direct_hci_snapshot.driver_busy;
+            body.push(
+                theme::card()
+                    .border_color(rgb(theme::palette().yellow))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("Nintendo hidraw access needed for live input"),
+                                    )
+                                    .child(theme::muted(err.to_string())),
+                            )
+                            .child(theme::button(
+                                "controllers-enable-hidraw",
+                                "Enable access (Polkit)...",
+                                !busy,
+                                theme::Tone::Secondary,
+                                cx.listener(|this, _, _, cx| {
+                                    this.direct_hci.setup_linux_virtual_devices();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .into_any_element(),
+            );
         }
 
-        body.push(
-            theme::card()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::BOLD)
-                                        .child("Want instant button-press wake without SYNC?"),
-                                )
-                                .child(theme::muted(
-                                    "Instant Wake Mode uses a dedicated USB Bluetooth dongle (or WinUSB) so Joy-Cons reconnect in ~270 ms automatically.",
-                                )),
-                        )
-                        .child(theme::button(
-                            "promo-instant-wake",
-                            "Try Instant Wake",
-                            true,
-                            theme::Tone::Primary,
-                            cx.listener(|this, _, _, cx| {
-                                this.set_app_mode(AppMode::DirectHci, cx);
-                            }),
-                        )),
-                )
-                .into_any_element(),
-        );
+        if cfg!(target_os = "linux")
+            && snapshot.is_some_and(|s| s.bluez_fast_connectable == Some(false))
+        {
+            let busy = self.direct_hci_snapshot.driver_busy;
+            body.push(
+                theme::card()
+                    .border_color(rgb(theme::palette().accent))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("Enable normal-button wake (Fast Page Scan)"),
+                                    )
+                                    .child(theme::muted(
+                                        "Your Bluetooth adapter supports Interlaced Fast Page Scan (fast-connectable), which lets sleeping Joy-Cons wake on a normal button press while keeping all other Bluetooth devices working.",
+                                    )),
+                            )
+                            .child(theme::button(
+                                "controllers-enable-fast-wake",
+                                "Enable Fast Wake (Polkit)...",
+                                !busy,
+                                theme::Tone::Primary,
+                                cx.listener(|this, _, _, cx| {
+                                    this.direct_hci.setup_linux_virtual_devices();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let show_direct_promo =
+            !cfg!(target_os = "linux") || self.direct_hci_snapshot.adapters.len() >= 2;
+        if show_direct_promo {
+            body.push(
+                theme::card()
+                    .border_color(rgb(if cfg!(target_os = "linux") {
+                        theme::palette().accent
+                    } else {
+                        theme::palette().border
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(if cfg!(target_os = "linux") {
+                                                "Second Bluetooth adapter detected — Instant Wake recommended"
+                                            } else {
+                                                "Want instant button-press wake without SYNC?"
+                                            }),
+                                    )
+                                    .child(theme::muted(if cfg!(target_os = "linux") {
+                                        "You have 2+ Bluetooth adapters, so you can dedicate your spare dongle to Instant Wake (Direct HCI) for ~270 ms wakes, Sleep-on-Quit, and /dev/uhid Native Joy-Con passthrough without touching your main BlueZ radio."
+                                    } else {
+                                        "Instant Wake Mode uses a dedicated USB Bluetooth dongle (or WinUSB) so Joy-Cons reconnect in ~270 ms automatically."
+                                    })),
+                            )
+                            .child(theme::button(
+                                "promo-instant-wake",
+                                if cfg!(target_os = "linux") {
+                                    "Switch to Instant Wake"
+                                } else {
+                                    "Try Instant Wake"
+                                },
+                                true,
+                                theme::Tone::Primary,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_app_mode(AppMode::DirectHci, cx);
+                                }),
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
 
         div()
             .flex()
@@ -1366,25 +1608,48 @@ impl PairingApp {
                 }),
             ));
         }
-        actions = actions
-            .child(theme::button(
-                format!("connect-{}", device.id),
-                "Connect",
-                false,
-                theme::Tone::Secondary,
-                |_, _, _| {},
-            ))
-            .child(theme::button(
-                format!("disconnect-{}", device.id),
-                "Disconnect",
-                false,
-                theme::Tone::Secondary,
-                |_, _, _| {},
-            ));
+        let disconnect_id = device.id.clone();
+        if cfg!(target_os = "linux") {
+            if device.paired {
+                let connected = device.bluetooth_connected == Some(true);
+                actions = actions.child(theme::button(
+                    format!("disconnect-{}", device.id),
+                    "Disconnect",
+                    controls && connected,
+                    theme::Tone::Secondary,
+                    cx.listener(move |this, _, _, cx| {
+                        this.submit(Command::Disconnect(disconnect_id.clone()), cx);
+                    }),
+                ));
+            }
+        } else {
+            actions = actions
+                .child(theme::button(
+                    format!("connect-{}", device.id),
+                    "Connect",
+                    false,
+                    theme::Tone::Secondary,
+                    |_, _, _| {},
+                ))
+                .child(theme::button(
+                    format!("disconnect-{}", device.id),
+                    "Disconnect",
+                    false,
+                    theme::Tone::Secondary,
+                    |_, _, _| {},
+                ));
+        }
         card = card.child(actions);
 
         if device.paired && device.bluetooth_connected != Some(true) {
-            card = card.child(theme::muted(RECONNECT_HINT));
+            let hint = if cfg!(target_os = "linux")
+                && snapshot.is_some_and(|s| s.bluez_fast_connectable == Some(true))
+            {
+                "Sleeping — press any button on this Joy-Con to wake it (Fast Page Scan active)."
+            } else {
+                RECONNECT_HINT
+            };
+            card = card.child(theme::muted(hint));
         }
         card
     }
@@ -1918,12 +2183,16 @@ impl PairingApp {
                             .child(CONNECTION_REASON),
                     )
                     .child(theme::section_label("WHAT THE BADGES MEAN"))
-                    .child(theme::muted(
-                        "Pairing is a saved Windows record, not proof of a live connection. A Bluetooth link is separate from HID availability, and HID availability is not proof that input reports are being read.",
-                    ))
-                    .child(theme::muted(
-                        "Windows may ask for pairing consent. Unexpected PIN ceremonies are never guessed or bypassed.",
-                    )),
+                    .child(theme::muted(if cfg!(target_os = "linux") {
+                        "Pairing is a saved BlueZ record, not proof of a live connection. A Bluetooth link is separate from HID availability (/dev/hidraw), and HID availability is not proof that input reports are being read."
+                    } else {
+                        "Pairing is a saved Windows record, not proof of a live connection. A Bluetooth link is separate from HID availability, and HID availability is not proof that input reports are being read."
+                    }))
+                    .child(theme::muted(if cfg!(target_os = "linux") {
+                        "BlueZ must bond the Joy-Con before hid-nintendo attaches. Unexpected PIN requests are never guessed or bypassed."
+                    } else {
+                        "Windows may ask for pairing consent. Unexpected PIN ceremonies are never guessed or bypassed."
+                    })),
             );
         }
         column
@@ -1969,9 +2238,11 @@ impl PairingApp {
                             .child(format!("{name} (Joy-Con {})", side_letter(side))),
                     ),
             )
-            .child(theme::muted(
-                "This removes this controller's Windows Bluetooth pairing. You will need to pair it again to use it. It is not a reconnect or disconnect workaround.",
-            ))
+            .child(theme::muted(if cfg!(target_os = "linux") {
+                "This removes this controller's BlueZ Bluetooth pairing. You will need to pair it again to use it."
+            } else {
+                "This removes this controller's Windows Bluetooth pairing. You will need to pair it again to use it. It is not a reconnect or disconnect workaround."
+            }))
             .child(
                 div()
                     .text_xs()
@@ -2324,7 +2595,11 @@ fn empty_state() -> Div {
             div()
                 .text_sm()
                 .text_color(rgb(theme::palette().muted))
-                .child("Hold the rail's SYNC button until the lights cycle, then select Scan."),
+                .child(if cfg!(target_os = "linux") {
+                    "Click + Pair Joy-Con above, then hold the rail's SYNC button until the lights cycle."
+                } else {
+                    "Hold the rail's SYNC button until the lights cycle, then select Scan."
+                }),
         )
         .child(
             div()
@@ -2346,6 +2621,28 @@ fn radio_heading(adapter: &AdapterState) -> &'static str {
 }
 
 fn radio_guidance(adapter: &AdapterState) -> &'static str {
+    #[cfg(target_os = "linux")]
+    match adapter {
+        AdapterState::Checking => {
+            "Waiting for BlueZ radio information. Pair and Remove stay disabled until Bluetooth is confirmed on."
+        }
+        AdapterState::On => {
+            "Radio enabled. Pairing, the Bluetooth link, and HID availability are tracked separately."
+        }
+        AdapterState::Off => {
+            "Turn on Bluetooth in KDE System Settings (or your desktop tray). JoyPair will detect it automatically and won't turn Bluetooth on for you."
+        }
+        AdapterState::Disabled => {
+            "Check your hardware wireless switch, airplane mode, or `rfkill` block state. Enable Bluetooth and JoyPair will detect it automatically."
+        }
+        AdapterState::Unavailable => {
+            "BlueZ has not exposed a Bluetooth radio (check bluetooth.service and your adapter). This doesn't prove the computer has no Bluetooth hardware."
+        }
+        AdapterState::Unknown(_) => {
+            "JoyPair couldn't confirm whether Bluetooth is on. Check KDE Bluetooth settings or `bluetooth.service`."
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     match adapter {
         AdapterState::Checking => {
             "Waiting for Windows radio information. Pair and Remove stay disabled until Bluetooth is confirmed on."
@@ -2475,7 +2772,7 @@ mod tests {
     fn radio_labels_are_distinct_and_never_claim_ready() {
         assert_eq!(radio_heading(&AdapterState::On), "Bluetooth is on");
         assert_eq!(radio_heading(&AdapterState::Off), "Bluetooth is off");
-        assert!(radio_guidance(&AdapterState::Off).contains("Turn on Bluetooth in Windows"));
+        assert!(radio_guidance(&AdapterState::Off).contains("Turn on Bluetooth in"));
         assert!(radio_guidance(&AdapterState::Disabled).contains("airplane mode"));
         assert!(radio_guidance(&AdapterState::Unavailable).contains("doesn't prove"));
         for adapter in [

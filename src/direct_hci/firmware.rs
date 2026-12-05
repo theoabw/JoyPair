@@ -12,13 +12,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(not(target_os = "linux"))]
 use super::{
-    AdapterInfo, HciInbound, HciTransport,
+    HciInbound,
     hci::{EVT_COMMAND_COMPLETE, OPCODE_READ_LOCAL_VERSION_INFO},
 };
+use super::{AdapterInfo, HciTransport};
 
+#[cfg(not(target_os = "linux"))]
 const REALTEK_VID: u16 = 0x0BDA;
+#[cfg(not(target_os = "linux"))]
 const OPCODE_RTL_DOWNLOAD: u16 = 0xFC20;
+#[cfg(not(target_os = "linux"))]
 const OPCODE_RTL_READ_ROM_VERSION: u16 = 0xFC6D;
 const RTBTCORE_MAGIC: &[u8; 8] = b"Realtech";
 const RTBTCORE_V2_MAGIC: &[u8; 8] = b"RTBTCore";
@@ -27,6 +32,7 @@ const RTL_SECTION_PATCH_IMAGE: u32 = 0x0000_0001;
 /// Minimal Realtek product-ID mapping for locating the user's OEM firmware file
 /// in Windows `DriverStore` and matching `lmp_subversion`.
 /// Includes OEM-rebranded Realtek dongles (e.g. ASUS USB-BT500, TP-Link UB500).
+#[cfg(not(target_os = "linux"))]
 struct RealtekChipHint {
     vid: u16,
     pid: u16,
@@ -35,6 +41,7 @@ struct RealtekChipHint {
     config_patterns: &'static [&'static str],
 }
 
+#[cfg(not(target_os = "linux"))]
 const REALTEK_CHIPS: &[RealtekChipHint] = &[
     RealtekChipHint {
         vid: REALTEK_VID,
@@ -103,71 +110,84 @@ pub fn ensure_adapter_firmware(
     info: &AdapterInfo,
     extra_search_dirs: &[PathBuf],
 ) -> Result<String, String> {
-    let chip = REALTEK_CHIPS
-        .iter()
-        .find(|c| c.vid == info.vid && c.pid == info.pid);
-    if info.vid != REALTEK_VID && chip.is_none() {
-        return Ok(format!(
-            "Adapter {:04X}:{:04X}: using resident/ROM firmware (no upload required).",
-            info.vid, info.pid
-        ));
-    }
-
-    // Query LMP subversion first. If firmware is already loaded in RAM (warm boot),
-    // the chip reports the patched LMP subversion rather than the ROM default.
-    let lmp_subver = read_lmp_subversion(transport)?;
-    if let Some(chip) = chip
-        && lmp_subver != chip.default_lmp_subver
+    #[cfg(target_os = "linux")]
     {
-        return Ok(format!(
-            "Realtek {:04X}:{:04X}: firmware already loaded in RAM (lmp_subver=0x{lmp_subver:04X}).",
+        let _ = (transport, extra_search_dirs);
+        Ok(format!(
+            "Adapter {:04X}:{:04X}: Linux kernel btusb manages controller firmware.",
             info.vid, info.pid
-        ));
+        ))
     }
 
-    let rom_ver = read_rtl_rom_version(transport).unwrap_or(0);
-    let fw_patterns = chip.map(|c| c.fw_patterns).unwrap_or(&["rtl"]);
-    let cfg_patterns = chip.map(|c| c.config_patterns).unwrap_or(&[]);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let chip = REALTEK_CHIPS
+            .iter()
+            .find(|c| c.vid == info.vid && c.pid == info.pid);
+        if info.vid != REALTEK_VID && chip.is_none() {
+            return Ok(format!(
+                "Adapter {:04X}:{:04X}: using resident/ROM firmware (no upload required).",
+                info.vid, info.pid
+            ));
+        }
 
-    let Some(fw_path) = find_local_firmware(fw_patterns, extra_search_dirs) else {
-        return Ok(format!(
-            "Realtek {:04X}:{:04X}: using resident RAM/ROM firmware (lmp_subver=0x{lmp_subver:04X}).",
-            info.vid, info.pid
-        ));
-    };
-    let fw_bytes = fs::read(&fw_path)
-        .map_err(|e| format!("Couldn't read Realtek firmware {}: {e}", fw_path.display()))?;
-    let is_v1 = fw_bytes.len() >= 16 && &fw_bytes[0..8] == RTBTCORE_MAGIC;
-    let is_v2 = fw_bytes.len() >= 20 && &fw_bytes[0..8] == RTBTCORE_V2_MAGIC;
-    if !is_v1 && !is_v2 {
-        // Never upload an unrecognized container (e.g., Windows PE `.dll`) via
-        // 0xFC20 — sending non-patch bytes wedges Realtek silicon.
-        return Ok(format!(
-            "Realtek {:04X}:{:04X}: skipping unrecognized file {}; using resident RAM/ROM firmware (lmp_subver=0x{lmp_subver:04X}).",
+        // Query LMP subversion first. If firmware is already loaded in RAM (warm boot),
+        // the chip reports the patched LMP subversion rather than the ROM default.
+        let lmp_subver = read_lmp_subversion(transport)?;
+        if let Some(chip) = chip
+            && lmp_subver != chip.default_lmp_subver
+        {
+            return Ok(format!(
+                "Realtek {:04X}:{:04X}: firmware already loaded in RAM (lmp_subver=0x{lmp_subver:04X}).",
+                info.vid, info.pid
+            ));
+        }
+
+        let rom_ver = read_rtl_rom_version(transport).unwrap_or(0);
+        let fw_patterns = chip.map(|c| c.fw_patterns).unwrap_or(&["rtl"]);
+        let cfg_patterns = chip.map(|c| c.config_patterns).unwrap_or(&[]);
+
+        let Some(fw_path) = find_local_firmware(fw_patterns, extra_search_dirs) else {
+            return Ok(format!(
+                "Realtek {:04X}:{:04X}: using resident RAM/ROM firmware (lmp_subver=0x{lmp_subver:04X}).",
+                info.vid, info.pid
+            ));
+        };
+        let fw_bytes = fs::read(&fw_path)
+            .map_err(|e| format!("Couldn't read Realtek firmware {}: {e}", fw_path.display()))?;
+        let is_v1 = fw_bytes.len() >= 16 && &fw_bytes[0..8] == RTBTCORE_MAGIC;
+        let is_v2 = fw_bytes.len() >= 20 && &fw_bytes[0..8] == RTBTCORE_V2_MAGIC;
+        if !is_v1 && !is_v2 {
+            // Never upload an unrecognized container (e.g., Windows PE `.dll`) via
+            // 0xFC20 — sending non-patch bytes wedges Realtek silicon.
+            return Ok(format!(
+                "Realtek {:04X}:{:04X}: skipping unrecognized file {}; using resident RAM/ROM firmware (lmp_subver=0x{lmp_subver:04X}).",
+                info.vid,
+                info.pid,
+                fw_path.display()
+            ));
+        }
+        let cfg_bytes = find_local_firmware(cfg_patterns, extra_search_dirs)
+            .and_then(|p| fs::read(p).ok())
+            .unwrap_or_default();
+
+        let payload = if is_v2 {
+            extract_rtbtcore_v2_patch(&fw_bytes, rom_ver, &cfg_bytes)?
+        } else {
+            extract_rtbtcore_patch(&fw_bytes, rom_ver, &cfg_bytes)?
+        };
+        upload_rtl_patch(transport, &payload)?;
+        Ok(format!(
+            "Realtek {:04X}:{:04X}: uploaded {} bytes from {} (rom_ver={rom_ver}).",
             info.vid,
             info.pid,
+            payload.len(),
             fw_path.display()
-        ));
+        ))
     }
-    let cfg_bytes = find_local_firmware(cfg_patterns, extra_search_dirs)
-        .and_then(|p| fs::read(p).ok())
-        .unwrap_or_default();
-
-    let payload = if is_v2 {
-        extract_rtbtcore_v2_patch(&fw_bytes, rom_ver, &cfg_bytes)?
-    } else {
-        extract_rtbtcore_patch(&fw_bytes, rom_ver, &cfg_bytes)?
-    };
-    upload_rtl_patch(transport, &payload)?;
-    Ok(format!(
-        "Realtek {:04X}:{:04X}: uploaded {} bytes from {} (rom_ver={rom_ver}).",
-        info.vid,
-        info.pid,
-        payload.len(),
-        fw_path.display()
-    ))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn wait_cmd_complete(
     transport: &mut dyn HciTransport,
     expected_opcode: u16,
@@ -188,6 +208,7 @@ fn wait_cmd_complete(
     ))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn read_lmp_subversion(transport: &mut dyn HciTransport) -> Result<u16, String> {
     transport.send_cmd(OPCODE_READ_LOCAL_VERSION_INFO, &[])?;
     let ret = wait_cmd_complete(transport, OPCODE_READ_LOCAL_VERSION_INFO)?;
@@ -197,6 +218,7 @@ fn read_lmp_subversion(transport: &mut dyn HciTransport) -> Result<u16, String> 
     Ok(u16::from_le_bytes([ret[7], ret[8]]))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn read_rtl_rom_version(transport: &mut dyn HciTransport) -> Result<u8, String> {
     transport.send_cmd(OPCODE_RTL_READ_ROM_VERSION, &[])?;
     let ret = wait_cmd_complete(transport, OPCODE_RTL_READ_ROM_VERSION)?;
@@ -334,6 +356,7 @@ pub fn extract_rtbtcore_v2_patch(
     Ok(out)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn upload_rtl_patch(transport: &mut dyn HciTransport, payload: &[u8]) -> Result<(), String> {
     const CHUNK_MAX: usize = 252;
     let total_chunks = payload.len().div_ceil(CHUNK_MAX);
@@ -394,11 +417,13 @@ fn search_dir_for_pattern(dir: &Path, patterns: &[&str], depth: usize) -> Option
         } else if depth > 0 && path.is_dir() {
             // Only recurse into Bluetooth/Realtek DriverStore packages to stay fast.
             let dir_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if depth > 1 || dir_name.contains("rtk") || dir_name.contains("bth") || dir_name.contains("bt")
+            if (depth > 1
+                || dir_name.contains("rtk")
+                || dir_name.contains("bth")
+                || dir_name.contains("bt"))
+                && let Some(found) = search_dir_for_pattern(&path, patterns, depth - 1)
             {
-                if let Some(found) = search_dir_for_pattern(&path, patterns, depth - 1) {
-                    return Some(found);
-                }
+                return Some(found);
             }
         }
     }

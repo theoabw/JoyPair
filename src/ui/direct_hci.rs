@@ -158,6 +158,8 @@ impl PairingApp {
 
         if let Some(error) = &snap.error
             && !error.starts_with("ViGEmBus isn't available")
+            && !error.starts_with("/dev/uhid isn't accessible")
+            && !error.starts_with("/dev/uinput isn't accessible")
         {
             body.push(
                 theme::card()
@@ -234,6 +236,24 @@ impl PairingApp {
         }
 
         let any_ready = snap.adapters.iter().any(|a| a.direct_ready);
+        if !snap.probed && !snap.running {
+            body.push(
+                theme::card()
+                    .items_center()
+                    .py_8()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Starting Bluetooth adapter..."),
+                    )
+                    .child(theme::muted(
+                        "Preparing your Bluetooth adapter for instant Joy-Con wakes...",
+                    ))
+                    .into_any_element(),
+            );
+            return body;
+        }
         if !any_ready && !snap.running {
             // One-time setup card directly on the home screen.
             body.push(self.direct_setup_card(cx).into_any_element());
@@ -370,6 +390,143 @@ impl PairingApp {
             card = card.child(theme::muted(
                 "No USB Bluetooth adapter was detected yet. Plug in a dedicated USB Bluetooth dongle and click Refresh.",
             ));
+        } else if cfg!(target_os = "linux") {
+            let cap_ok = {
+                #[cfg(target_os = "linux")]
+                {
+                    crate::direct_hci::transport_linux::has_cap_net_admin()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    false
+                }
+            };
+            if single_adapter {
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgba((theme::palette().yellow << 8) | 0x18))
+                        .border_1()
+                        .border_color(rgba((theme::palette().yellow << 8) | 0x66))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::palette().yellow))
+                                .child("Recommended only with 2+ Bluetooth adapters"),
+                        )
+                        .child(theme::muted(
+                            "Only one Bluetooth adapter was found on this PC. Taking it over for Direct HCI pauses BlueZ for Bluetooth headphones, mice, and keyboards until you restore it. On single-adapter Linux PCs, Standard Bluetooth (BlueZ) with Fast Page Scan is recommended instead.",
+                        )),
+                );
+            }
+            card = card.child(theme::muted(if cap_ok {
+                "Choose a spare Bluetooth adapter below to switch from BlueZ to Direct HCI. You can restore BlueZ anytime in one click."
+            } else {
+                "Click Set up below and approve one Polkit password prompt. JoyPair will power off the selected adapter, grant itself CAP_NET_ADMIN, enable /dev/uhid & /dev/uinput, and restart automatically."
+            }));
+            for (idx, adapter) in snap.adapters.iter().enumerate() {
+                if let Some(hci_name) = adapter.instance_id.clone() {
+                    let is_down = adapter.driver_hint.contains("powered off");
+                    let adapter_for_modal = adapter.clone();
+                    let mut btns = div().flex().items_center().gap_2();
+                    if is_down {
+                        btns = btns.child(theme::button(
+                            format!("setup-restore-{idx}"),
+                            "Restore BlueZ",
+                            !busy,
+                            theme::Tone::Secondary,
+                            cx.listener(move |this, _, _, cx| {
+                                this.restore_direct_adapter(hci_name.clone(), cx);
+                            }),
+                        ));
+                    }
+                    if !adapter.direct_ready {
+                        let is_builtin = adapter.is_external == Some(false);
+                        btns = btns.child(theme::button(
+                            format!("setup-bind-{idx}"),
+                            "Set up for Direct HCI...",
+                            !busy,
+                            if single_adapter || is_builtin {
+                                theme::Tone::Danger
+                            } else {
+                                theme::Tone::Primary
+                            },
+                            cx.listener(move |this, _, _, cx| {
+                                this.pending_direct_bind = Some(adapter_for_modal.clone());
+                                cx.notify();
+                            }),
+                        ));
+                    }
+                    let mut title_row = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!(
+                                    "{} ({:04X}:{:04X})",
+                                    adapter.label, adapter.vid, adapter.pid
+                                )),
+                        );
+                    if adapter.is_external == Some(true) {
+                        if single_adapter {
+                            title_row = title_row.child(theme::badge(
+                                "External dongle (only adapter)",
+                                theme::palette().yellow,
+                            ));
+                        } else {
+                            title_row = title_row.child(theme::badge(
+                                "Dedicated spare (Recommended)",
+                                theme::palette().accent,
+                            ));
+                        }
+                    } else if adapter.is_external == Some(false) {
+                        title_row = title_row.child(theme::badge(
+                            if single_adapter {
+                                "Built-in (only adapter)"
+                            } else {
+                                "Built-in"
+                            },
+                            theme::palette().subtle,
+                        ));
+                    }
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(theme::palette().elevated))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0()
+                                    .flex_auto()
+                                    .min_w(px(120.0))
+                                    .child(title_row)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(theme::palette().subtle))
+                                            .child(adapter.driver_hint.clone()),
+                                    ),
+                            )
+                            .child(btns),
+                    );
+                }
+            }
         } else if !single_adapter {
             card = card.child(theme::muted(
                 "Choose a dedicated Bluetooth dongle below to bind to Microsoft's inbox WinUSB driver. Your other Bluetooth adapter stays untouched for headphones, mice, and keyboards.",
@@ -528,15 +685,21 @@ impl PairingApp {
                 .border_t_1()
                 .border_color(rgb(theme::palette().border))
                 .child(
-                    theme::muted(
-                        "Prefer no driver changes? Standard Windows Bluetooth mode stays available anytime.",
-                    )
+                    theme::muted(if cfg!(target_os = "linux") {
+                        "Prefer leaving BlueZ untouched? Standard Linux Bluetooth mode stays available anytime."
+                    } else {
+                        "Prefer no driver changes? Standard Windows Bluetooth mode stays available anytime."
+                    })
                     .flex_1()
                     .min_w(px(0.0)),
                 )
                 .child(theme::button(
                     "setup-use-windows-bt",
-                    "Use Windows Bluetooth",
+                    if cfg!(target_os = "linux") {
+                        "Use Standard BlueZ"
+                    } else {
+                        "Use Windows Bluetooth"
+                    },
                     !busy,
                     theme::Tone::Secondary,
                     cx.listener(|this, _, _, cx| {
@@ -576,12 +739,28 @@ impl PairingApp {
                 ),
             )
         } else if !snap.driver_available {
-            (
-                theme::palette().yellow,
+            let missing_msg = if cfg!(target_os = "linux") {
+                if let Some(err) = &snap.error
+                    && (err.starts_with("/dev/uhid") || err.starts_with("/dev/uinput"))
+                {
+                    format!("{err}{dsu_suffix}")
+                } else {
+                    let dev = match self.settings.config.virtual_gamepad_kind {
+                        VirtualGamepadKind::Xbox360 => "/dev/uinput",
+                        VirtualGamepadKind::SwitchNative | VirtualGamepadKind::DualShock4 => {
+                            "/dev/uhid"
+                        }
+                    };
+                    format!(
+                        "{dev} not accessible — enable access in Settings for {kind_label} output.{dsu_suffix}"
+                    )
+                }
+            } else {
                 format!(
                     "ViGEmBus driver not detected — install ViGEmBus for virtual {kind_label} output.{dsu_suffix}"
-                ),
-            )
+                )
+            };
+            (theme::palette().yellow, missing_msg)
         } else if snap.outputs.iter().any(|o| o.plugged) {
             let names: Vec<_> = snap
                 .outputs
@@ -594,12 +773,14 @@ impl PairingApp {
                 format!("{kind_label} active: {}{dsu_suffix}", names.join(", ")),
             )
         } else {
-            (
-                theme::palette().green,
+            let ready_msg = if cfg!(target_os = "linux") {
+                format!("{kind_label} ready — attaches automatically when a Joy-Con wakes.{dsu_suffix}")
+            } else {
                 format!(
                     "{kind_label} ready (ViGEmBus detected) — plugs in when a Joy-Con wakes.{dsu_suffix}"
-                ),
-            )
+                )
+            };
+            (theme::palette().green, ready_msg)
         };
 
         theme::card().child(
@@ -645,6 +826,7 @@ impl PairingApp {
     pub(super) fn settings_main(&self, cx: &mut Context<Self>) -> Div {
         let mode_label = match self.settings.config.mode {
             AppMode::DirectHci => "Instant Wake Mode (Direct HCI)",
+            AppMode::WindowsBluetooth if cfg!(target_os = "linux") => "Standard Bluetooth Mode (BlueZ)",
             AppMode::WindowsBluetooth => "Standard Windows Bluetooth Mode",
         };
         div()
@@ -790,26 +972,67 @@ impl PairingApp {
             row
         };
 
-        theme::card()
-            .child(theme::section_label("CONNECTION MODE"))
-            .child(option(
-                "mode-direct-hci",
-                "Instant Wake (Direct HCI)",
-                "Dedicated USB Bluetooth dongle (recommended) or built-in adapter on WinUSB. Joy-Cons wake in ~270 ms on any button press without SYNC and run automatically in the background.",
-                "Select",
-                current == AppMode::DirectHci,
-                AppMode::DirectHci,
-                cx,
-            ))
-            .child(option(
+        let has_spare_adapter = self.direct_hci_snapshot.adapters.len() >= 2;
+        if cfg!(target_os = "linux") {
+            let bluez_option = option(
                 "mode-windows-bt",
-                "Standard Windows Bluetooth",
-                "Uses Windows' built-in Bluetooth stack with zero driver changes. Includes opt-in immediate unpair + automatic pairing on SYNC.",
+                if has_spare_adapter {
+                    "Standard Bluetooth (BlueZ)"
+                } else {
+                    "Standard Bluetooth (BlueZ · Recommended)"
+                },
+                "Uses Linux BlueZ and kernel hid-nintendo with zero adapter disruption so headphones, mice, and keyboards keep working. Supports + Pair Joy-Con, normal-button wakes (with Fast Page Scan), native Steam Joy-Cons, and live input preview.",
                 "Select",
                 current == AppMode::WindowsBluetooth,
                 AppMode::WindowsBluetooth,
                 cx,
-            ))
+            );
+            let direct_option = option(
+                "mode-direct-hci",
+                if has_spare_adapter {
+                    "Instant Wake (Direct HCI · Recommended)"
+                } else {
+                    "Instant Wake (Direct HCI · best with 2+ adapters)"
+                },
+                if has_spare_adapter {
+                    "2+ Bluetooth adapters detected — dedicate your spare USB dongle over Linux HCI_CHANNEL_USER for ~270 ms wakes, Sleep-on-Quit, and /dev/uhid Native Joy-Con passthrough while your main BlueZ adapter stays untouched."
+                } else {
+                    "Best if you have a second, dedicated Bluetooth adapter (2+ adapters total). Takes exclusive ownership of one radio over Linux HCI_CHANNEL_USER for ~270 ms wakes, Sleep-on-Quit, and /dev/uhid Native Joy-Con passthrough. Not recommended on single-adapter PCs because it pauses BlueZ on that radio."
+                },
+                "Select",
+                current == AppMode::DirectHci,
+                AppMode::DirectHci,
+                cx,
+            );
+            let mut card = theme::card().child(theme::section_label("CONNECTION MODE"));
+            if has_spare_adapter {
+                card = card.child(direct_option).child(bluez_option);
+            } else {
+                card = card.child(bluez_option).child(direct_option);
+            }
+            card
+        } else {
+            theme::card()
+                .child(theme::section_label("CONNECTION MODE"))
+                .child(option(
+                    "mode-direct-hci",
+                    "Instant Wake (Direct HCI)",
+                    "Dedicated USB Bluetooth dongle (recommended when you have 2+ adapters) or built-in adapter on WinUSB. Joy-Cons wake in ~270 ms on any button press without SYNC and run automatically in the background.",
+                    "Select",
+                    current == AppMode::DirectHci,
+                    AppMode::DirectHci,
+                    cx,
+                ))
+                .child(option(
+                    "mode-windows-bt",
+                    "Standard Windows Bluetooth",
+                    "Uses Windows' built-in Bluetooth stack with zero driver changes. Includes opt-in immediate unpair + automatic pairing on SYNC.",
+                    "Select",
+                    current == AppMode::WindowsBluetooth,
+                    AppMode::WindowsBluetooth,
+                    cx,
+                ))
+        }
     }
 
     fn appearance_card(&self, cx: &mut Context<Self>) -> Div {
@@ -854,7 +1077,7 @@ impl PairingApp {
                 div()
                     .text_xs()
                     .text_color(rgb(theme::palette().subtle))
-                    .child("System follows your Windows light or dark mode automatically."),
+                    .child("System follows your desktop light or dark mode automatically."),
             )
     }
 
@@ -945,7 +1168,11 @@ impl PairingApp {
             card = card.child(theme::toggle(
                 "toggle-input-monitoring",
                 "Read controller input",
-                "Decodes native Windows HID reports, battery, sticks, buttons and raw IMU data.",
+                if cfg!(target_os = "linux") {
+                    "Reads Nintendo Switch /dev/hidraw reports passively (battery, sticks, buttons, and raw IMU) without interfering with hid-nintendo."
+                } else {
+                    "Decodes native Windows HID reports, battery, sticks, buttons and raw IMU data."
+                },
                 monitoring,
                 self.input_snapshot.supported,
                 cx.listener(|this, _, _, cx| {
@@ -960,11 +1187,35 @@ impl PairingApp {
             ));
         }
 
+        let mut kind_row = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2();
+        if cfg!(target_os = "linux") {
+            kind_row = kind_row.child(kind_choice(
+                "vpad-kind-switch",
+                VirtualGamepadKind::SwitchNative,
+                cx,
+            ));
+        }
+        kind_row = kind_row
+            .child(kind_choice("vpad-kind-x360", VirtualGamepadKind::Xbox360, cx))
+            .child(kind_choice("vpad-kind-ds4", VirtualGamepadKind::DualShock4, cx));
+
         card = card
             .child(theme::toggle(
                 "toggle-virtual-gamepad",
-                "Virtual controller (ViGEmBus)",
-                "Exposes connected Joy-Cons as an Xbox 360 or DualShock 4 (with gyro) controller. Turn off in Standard BT mode if Steam Input handles your Joy-Cons directly.",
+                if cfg!(target_os = "linux") {
+                    "Virtual controller (/dev/uhid & /dev/uinput)"
+                } else {
+                    "Virtual controller (ViGEmBus)"
+                },
+                if cfg!(target_os = "linux") {
+                    "Exposes Direct HCI Joy-Cons as authentic Switch HID devices (real Steam Joy-Cons + raw HD Rumble), or as Xbox 360 / DualShock 4 (with gyro)."
+                } else {
+                    "Exposes connected Joy-Cons as an Xbox 360 or DualShock 4 (with gyro) controller. Turn off in Standard BT mode if Steam Input handles your Joy-Cons directly."
+                },
                 virtual_gamepad,
                 true,
                 cx.listener(|this, _, _, cx| {
@@ -983,20 +1234,16 @@ impl PairingApp {
                     .gap_2()
                     .px_3()
                     .py_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(kind_choice("vpad-kind-x360", VirtualGamepadKind::Xbox360, cx))
-                            .child(kind_choice("vpad-kind-ds4", VirtualGamepadKind::DualShock4, cx)),
-                    )
+                    .child(kind_row)
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(theme::palette().subtle))
-                            .child("Xbox 360 (default) works with every XInput game. DualShock 4 (Gyro) emulates a PS4 controller so Steam Input and emulators receive 6-axis gyro (games will show PlayStation prompts)."),
+                            .child(if cfg!(target_os = "linux") {
+                                "Native Joy-Con (UHID) exposes real Nintendo Switch HID devices so Linux hid-nintendo, Steam Input, and SDL get native Joy-Con icons, gyro, L/R combining, and raw Nintendo HD Rumble. Xbox 360 (/dev/uinput) and DualShock 4 (/dev/uhid + gyro) are also available."
+                            } else {
+                                "Xbox 360 (default) works with every XInput game. DualShock 4 (Gyro) emulates a PS4 controller so Steam Input and emulators receive 6-axis gyro (games will show PlayStation prompts)."
+                            }),
                     ),
             )
             .child(theme::toggle(
@@ -1004,9 +1251,17 @@ impl PairingApp {
                 "Cemuhook DSU motion server (UDP 26760)",
                 match dsu_status {
                     Some(status) if dsu_server => {
-                        format!("Listening on {status}. Works with Dolphin, Cemu, Ryujinx, and Yuzu without needing ViGEmBus.")
+                        if cfg!(target_os = "linux") {
+                            format!("Listening on {status}. Works standalone with Dolphin, Cemu, Ryujinx, and Yuzu.")
+                        } else {
+                            format!("Listening on {status}. Works with Dolphin, Cemu, Ryujinx, and Yuzu without needing ViGEmBus.")
+                        }
                     }
-                    _ => "Streams calibrated 6-axis gyro and accel on 127.0.0.1:26760 for Dolphin, Cemu, Ryujinx, and Yuzu (no ViGEmBus required).".into(),
+                    _ => if cfg!(target_os = "linux") {
+                        "Streams calibrated 6-axis gyro and accel on 127.0.0.1:26760 for Dolphin, Cemu, Ryujinx, and Yuzu (works standalone).".into()
+                    } else {
+                        "Streams calibrated 6-axis gyro and accel on 127.0.0.1:26760 for Dolphin, Cemu, Ryujinx, and Yuzu (no ViGEmBus required).".into()
+                    },
                 },
                 dsu_server,
                 true,
@@ -1043,27 +1298,95 @@ impl PairingApp {
                     this.apply_input_settings(next, cx);
                 }),
             ))
-            .child(
-                div()
+            .child({
+                let hidraw_permission_error = if cfg!(target_os = "linux") && !is_direct {
+                    self.input_snapshot
+                        .error
+                        .as_deref()
+                        .filter(|e| e.contains("hidraw"))
+                        .map(|e| e.to_string())
+                } else {
+                    None
+                };
+                let access_ok = driver_available && hidraw_permission_error.is_none();
+                let mut status_row = div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
+                    .justify_between()
                     .gap_2()
-                    .child(theme::dot(if driver_available {
-                        theme::palette().green
-                    } else {
-                        theme::palette().yellow
-                    }))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(theme::palette().muted))
-                            .child(if driver_available {
-                                "ViGEmBus detected."
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_auto()
+                            .min_w(px(160.0))
+                            .child(theme::dot(if access_ok {
+                                theme::palette().green
                             } else {
-                                "ViGEmBus is not installed. Controller wakes and live preview still work without it."
-                            }),
-                    ),
-            );
+                                theme::palette().yellow
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::palette().muted))
+                                    .child(if cfg!(target_os = "linux") {
+                                        if let Some(err) = hidraw_permission_error.as_deref() {
+                                            err.to_string()
+                                        } else if driver_available {
+                                            match vpad_kind {
+                                                VirtualGamepadKind::Xbox360 => {
+                                                    "/dev/uinput accessible.".to_string()
+                                                }
+                                                VirtualGamepadKind::SwitchNative
+                                                | VirtualGamepadKind::DualShock4 => {
+                                                    "/dev/uhid accessible.".to_string()
+                                                }
+                                            }
+                                        } else if let Some(err) = self
+                                            .direct_hci_snapshot
+                                            .error
+                                            .as_deref()
+                                            .filter(|e| {
+                                                e.starts_with("/dev/uhid")
+                                                    || e.starts_with("/dev/uinput")
+                                            })
+                                        {
+                                            err.to_string()
+                                        } else {
+                                            match vpad_kind {
+                                                VirtualGamepadKind::Xbox360 => {
+                                                    "/dev/uinput isn't accessible to your user yet. Wakes, preview, and DSU still work.".to_string()
+                                                }
+                                                VirtualGamepadKind::SwitchNative
+                                                | VirtualGamepadKind::DualShock4 => {
+                                                    "/dev/uhid isn't accessible to your user yet. Wakes, preview, and DSU still work.".to_string()
+                                                }
+                                            }
+                                        }
+                                    } else if driver_available {
+                                        "ViGEmBus detected.".to_string()
+                                    } else {
+                                        "ViGEmBus is not installed. Controller wakes and live preview still work without it.".to_string()
+                                    }),
+                            ),
+                    );
+                if cfg!(target_os = "linux") && !access_ok {
+                    let busy = self.direct_hci_snapshot.driver_busy;
+                    status_row = status_row.child(theme::button(
+                        "linux-enable-udev",
+                        "Enable access (Polkit)...",
+                        !busy,
+                        theme::Tone::Secondary,
+                        cx.listener(|this, _, _, cx| {
+                            this.direct_hci.setup_linux_virtual_devices();
+                            cx.notify();
+                        }),
+                    ));
+                }
+                status_row
+            });
 
         if !outputs.is_empty() {
             card = card.child(div().flex().flex_wrap().gap_2().children(outputs.iter().map(
@@ -1124,6 +1447,8 @@ impl PairingApp {
                 let status_badge = theme::badge(
                     if adapter.direct_ready {
                         "Instant Wake ready"
+                    } else if cfg!(target_os = "linux") {
+                        "Linux BlueZ"
                     } else {
                         "Windows Bluetooth"
                     },
@@ -1135,32 +1460,58 @@ impl PairingApp {
                 );
 
                 let action_btn = if let Some(instance_id) = adapter.instance_id.clone() {
-                    let is_winusb =
-                        adapter.direct_ready || adapter.driver_hint.starts_with("WinUSB");
-                    if is_winusb {
-                        Some(theme::button(
-                            format!("direct-restore-{idx}"),
-                            "Restore Windows BT",
-                            !busy,
-                            theme::Tone::Secondary,
-                            cx.listener(move |this, _, _, cx| {
-                                this.restore_direct_adapter(instance_id.clone(), cx);
-                            }),
-                        ))
-                    } else if !single_adapter {
-                        let adapter_for_modal = adapter.clone();
-                        Some(theme::button(
-                            format!("direct-bind-{idx}"),
-                            "Bind WinUSB...",
-                            !busy,
-                            theme::Tone::Secondary,
-                            cx.listener(move |this, _, _, cx| {
-                                this.pending_direct_bind = Some(adapter_for_modal.clone());
-                                cx.notify();
-                            }),
-                        ))
+                    if cfg!(target_os = "linux") {
+                        if adapter.direct_ready {
+                            Some(theme::button(
+                                format!("direct-restore-{idx}"),
+                                "Restore BlueZ",
+                                !busy,
+                                theme::Tone::Secondary,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.restore_direct_adapter(instance_id.clone(), cx);
+                                }),
+                            ))
+                        } else {
+                            let adapter_for_modal = adapter.clone();
+                            Some(theme::button(
+                                format!("direct-bind-{idx}"),
+                                "Set up for Direct HCI...",
+                                !busy,
+                                theme::Tone::Secondary,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.pending_direct_bind = Some(adapter_for_modal.clone());
+                                    cx.notify();
+                                }),
+                            ))
+                        }
                     } else {
-                        None
+                        let is_winusb =
+                            adapter.direct_ready || adapter.driver_hint.starts_with("WinUSB");
+                        if is_winusb {
+                            Some(theme::button(
+                                format!("direct-restore-{idx}"),
+                                "Restore Windows BT",
+                                !busy,
+                                theme::Tone::Secondary,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.restore_direct_adapter(instance_id.clone(), cx);
+                                }),
+                            ))
+                        } else if !single_adapter {
+                            let adapter_for_modal = adapter.clone();
+                            Some(theme::button(
+                                format!("direct-bind-{idx}"),
+                                "Bind WinUSB...",
+                                !busy,
+                                theme::Tone::Secondary,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.pending_direct_bind = Some(adapter_for_modal.clone());
+                                    cx.notify();
+                                }),
+                            ))
+                        } else {
+                            None
+                        }
                     }
                 } else {
                     None
@@ -1183,6 +1534,32 @@ impl PairingApp {
                 if let Some(btn) = action_btn {
                     bottom_row = bottom_row.child(btn);
                 }
+
+                let mut badges = div().flex().items_center().flex_wrap().gap_1();
+                if adapter.is_external == Some(true) {
+                    badges = badges.child(theme::badge(
+                        if single_adapter {
+                            "External dongle (only adapter)"
+                        } else {
+                            "External dongle"
+                        },
+                        if single_adapter {
+                            theme::palette().yellow
+                        } else {
+                            theme::palette().accent
+                        },
+                    ));
+                } else if adapter.is_external == Some(false) {
+                    badges = badges.child(theme::badge(
+                        if single_adapter {
+                            "Built-in (only adapter)"
+                        } else {
+                            "Built-in"
+                        },
+                        theme::palette().subtle,
+                    ));
+                }
+                badges = badges.child(status_badge);
 
                 let mut row = div()
                     .id(("direct-adapter", idx))
@@ -1221,7 +1598,7 @@ impl PairingApp {
                                         adapter.label, adapter.vid, adapter.pid
                                     )),
                             )
-                            .child(status_badge),
+                            .child(badges),
                     )
                     .child(bottom_row);
 
@@ -1235,7 +1612,8 @@ impl PairingApp {
             }
         }
 
-        if single_adapter
+        if !cfg!(target_os = "linux")
+            && single_adapter
             && let Some(only) = snap
                 .adapters
                 .first()
@@ -1426,9 +1804,20 @@ impl PairingApp {
         {
             return Some(selected.clone());
         }
+        if let Some(saved) = &self.settings.config.direct_hci_adapter
+            && let Some(found) = adapters.iter().find(|a| {
+                a.id.eq_ignore_ascii_case(saved)
+                    || (a.vid != 0
+                        && format!("{:04x}:{:04x}", a.vid, a.pid).eq_ignore_ascii_case(saved))
+            })
+        {
+            return Some(found.id.clone());
+        }
         adapters
             .iter()
-            .find(|a| a.direct_ready)
+            .find(|a| a.direct_ready && a.is_external == Some(true))
+            .or_else(|| adapters.iter().find(|a| a.direct_ready))
+            .or_else(|| adapters.iter().find(|a| a.is_external == Some(true)))
             .or_else(|| adapters.first())
             .map(|a| a.id.clone())
     }
@@ -1466,7 +1855,12 @@ impl PairingApp {
                 self.input.update_settings(native_input);
 
                 self.direct_hci.update_input_settings(self.input_settings());
-                let adapter_id = self.effective_direct_adapter_id();
+                let adapter_id = self
+                    .settings
+                    .config
+                    .direct_hci_adapter
+                    .clone()
+                    .or_else(|| self.effective_direct_adapter_id());
                 self.direct_hci.set_auto_run(
                     true,
                     adapter_id,
@@ -1486,12 +1880,12 @@ impl PairingApp {
 
     pub(super) fn toggle_start_with_windows(&mut self, cx: &mut Context<Self>) {
         let next = !self.settings.config.start_with_windows;
-        if !self.preview_mode {
-            if let Err(error) = crate::startup::set_start_with_os(next) {
-                self.state.error = Some(error);
-                cx.notify();
-                return;
-            }
+        if !self.preview_mode
+            && let Err(error) = crate::startup::set_start_with_os(next)
+        {
+            self.state.error = Some(error);
+            cx.notify();
+            return;
         }
         let mut config = self.settings.config.clone();
         config.start_with_windows = next;
@@ -1534,9 +1928,37 @@ impl PairingApp {
             cx.notify();
             return;
         }
+        // Persist the user's chosen adapter (prefer VID:PID so Linux survives hciX renumbering).
+        let remembered = self
+            .direct_hci_snapshot
+            .adapters
+            .iter()
+            .find(|a| {
+                a.instance_id.as_deref() == Some(instance_id.as_str())
+                    || a.id.eq_ignore_ascii_case(&instance_id)
+            })
+            .map(|a| {
+                if a.vid != 0 {
+                    format!("{:04X}:{:04X}", a.vid, a.pid)
+                } else {
+                    a.id.clone()
+                }
+            })
+            .unwrap_or_else(|| instance_id.clone());
+        let mut config = self.settings.config.clone();
+        config.direct_hci_adapter = Some(remembered.clone());
+        let _ = config.save();
+        self.settings.config = config;
+
         // Make sure we are in DirectHci auto-run mode so binding immediately starts listening!
         if self.settings.config.mode != AppMode::DirectHci {
             self.set_app_mode(AppMode::DirectHci, cx);
+        } else {
+            self.direct_hci.set_auto_run(
+                true,
+                Some(remembered),
+                self.settings.config.direct_hci_sleep_on_stop,
+            );
         }
         self.direct_hci.bind_winusb(instance_id);
         cx.notify();
@@ -1548,6 +1970,10 @@ impl PairingApp {
             cx.notify();
             return;
         }
+        let mut config = self.settings.config.clone();
+        config.direct_hci_adapter = None;
+        let _ = config.save();
+        self.settings.config = config;
         self.direct_hci.restore_windows_bluetooth(instance_id);
         self.input.update_settings(self.input_settings());
         cx.notify();
@@ -1556,7 +1982,13 @@ impl PairingApp {
     pub(super) fn direct_bind_modal(&self, adapter: &AdapterInfo, cx: &mut Context<Self>) -> Div {
         let single_adapter = self.direct_hci_snapshot.adapters.len() <= 1;
         let instance_id = adapter.instance_id.clone().unwrap_or_default();
-        let warning = if single_adapter {
+        let warning = if cfg!(target_os = "linux") {
+            if single_adapter {
+                "This is your only Bluetooth adapter. Powering it off for Direct HCI temporarily pauses BlueZ (headphones, mice, keyboards) until you click Restore BlueZ."
+            } else {
+                "BlueZ will stop using this adapter while Direct HCI owns it. Your other Bluetooth adapter stays untouched."
+            }
+        } else if single_adapter {
             "This is your only Bluetooth adapter. Binding WinUSB temporarily disables Windows Bluetooth (headphones, mice, keyboards) until you click Restore Windows BT."
         } else {
             "Windows Bluetooth will stop using this adapter while it is bound to WinUSB. Your other Bluetooth adapter stays untouched."
@@ -1584,14 +2016,20 @@ impl PairingApp {
                     .text_color(rgb(theme::palette().yellow))
                     .child(warning),
             )
-            .child(theme::muted(
-                "JoyPair uses Microsoft's inbox WinUSB.sys and leaves your OEM Bluetooth driver untouched in Windows DriverStore. You can restore Windows Bluetooth anytime in one click in Settings (or with `joypair-cli direct restore`).",
-            ))
+            .child(theme::muted(if cfg!(target_os = "linux") {
+                "JoyPair will ask for your password once (Polkit) to power off this adapter via `btmgmt`, grant itself CAP_NET_ADMIN (`setcap`), enable `/dev/uhid` & `/dev/uinput` (`70-joypair.rules`), and automatically restart. You can restore BlueZ anytime in one click."
+            } else {
+                "JoyPair uses Microsoft's inbox WinUSB.sys and leaves your OEM Bluetooth driver untouched in Windows DriverStore. You can restore Windows Bluetooth anytime in one click in Settings (or with `joypair-cli direct restore`)."
+            }))
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(theme::palette().subtle))
-                    .child(format!("PnP Instance: {instance_id}")),
+                    .child(if cfg!(target_os = "linux") {
+                        format!("HCI Interface: {instance_id}")
+                    } else {
+                        format!("PnP Instance: {instance_id}")
+                    }),
             )
             .child(
                 div()
@@ -1610,7 +2048,11 @@ impl PairingApp {
                     ))
                     .child(theme::button(
                         "confirm-direct-bind",
-                        "Bind WinUSB",
+                        if cfg!(target_os = "linux") {
+                            "Set up & restart"
+                        } else {
+                            "Bind WinUSB"
+                        },
                         !instance_id.is_empty(),
                         if single_adapter {
                             theme::Tone::Danger
@@ -1662,6 +2104,9 @@ pub(super) fn direct_hci_heading(snap: &DirectHciSnapshot) -> (String, u32) {
             theme::palette().green,
         );
     }
+    if !snap.probed {
+        return ("Starting Bluetooth adapter...".into(), theme::palette().yellow);
+    }
     if let Some(ready) = snap.adapters.iter().find(|a| a.direct_ready) {
         return (format!("Connecting to {}...", ready.label), theme::palette().yellow);
     }
@@ -1684,6 +2129,10 @@ mod tests {
         let mut snap = DirectHciSnapshot::initial(InputSettings::default());
         snap.supported = true;
         let (title, _) = direct_hci_heading(&snap);
+        assert!(title.contains("Starting Bluetooth adapter"));
+
+        snap.probed = true;
+        let (title, _) = direct_hci_heading(&snap);
         assert!(title.contains("Bluetooth dongle"));
 
         snap.adapters.push(AdapterInfo {
@@ -1693,6 +2142,7 @@ mod tests {
             vid: 0x0BDA,
             pid: 0xB850,
             direct_ready: true,
+            is_external: Some(false),
             driver_hint: "WinUSB (ready)".into(),
         });
         let (title, _) = direct_hci_heading(&snap);

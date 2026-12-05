@@ -37,9 +37,11 @@ pub struct PairedSummary {
 pub struct DirectHciSnapshot {
     pub supported: bool,
     pub auto_run: bool,
+    pub probed: bool,
     pub running: bool,
     pub ready: bool,
     pub driver_busy: bool,
+    pub needs_relaunch: bool,
     pub pairing_mode: bool,
     pub pairing_seconds_left: Option<u32>,
     pub adapters: Vec<AdapterInfo>,
@@ -67,9 +69,11 @@ impl DirectHciSnapshot {
         Self {
             supported: cfg!(any(windows, target_os = "linux")),
             auto_run: false,
+            probed: false,
             running: false,
             ready: false,
             driver_busy: false,
+            needs_relaunch: false,
             pairing_mode: false,
             pairing_seconds_left: None,
             adapters: Vec::new(),
@@ -124,6 +128,7 @@ pub enum DirectHciCommand {
     RestoreWindowsBluetooth {
         instance_id: String,
     },
+    SetupLinuxVirtualDevices,
     DismissError,
 }
 
@@ -220,6 +225,10 @@ impl DirectHciService {
     pub fn restore_windows_bluetooth(&self, instance_id: String) {
         self.send(DirectHciCommand::RestoreWindowsBluetooth { instance_id });
     }
+
+    pub fn setup_linux_virtual_devices(&self) {
+        self.send(DirectHciCommand::SetupLinuxVirtualDevices);
+    }
 }
 
 struct ActiveSession {
@@ -241,7 +250,9 @@ struct WorkerState {
     error: Option<String>,
     notice: Option<String>,
     driver_busy: bool,
+    needs_relaunch: bool,
     auto_run: bool,
+    probed: bool,
     preferred_adapter_id: Option<String>,
     next_auto_probe: Instant,
     active: Option<ActiveSession>,
@@ -257,7 +268,9 @@ impl WorkerState {
             error: None,
             notice: None,
             driver_busy: false,
+            needs_relaunch: false,
             auto_run: false,
+            probed: false,
             preferred_adapter_id: None,
             next_auto_probe: Instant::now(),
             active: None,
@@ -289,7 +302,11 @@ impl WorkerState {
                         if same_inst || adapter.id.eq_ignore_ascii_case(&session.adapter.id) {
                             *adapter = session.adapter.clone();
                             adapter.direct_ready = true;
-                            adapter.driver_hint = "WinUSB (Direct HCI active)".into();
+                            adapter.driver_hint = if cfg!(target_os = "linux") {
+                                "Linux HCI_CHANNEL_USER (Direct HCI active)".into()
+                            } else {
+                                "WinUSB (Direct HCI active)".into()
+                            };
                             matched = true;
                             break;
                         }
@@ -297,7 +314,11 @@ impl WorkerState {
                     if !matched {
                         let mut active_info = session.adapter.clone();
                         active_info.direct_ready = true;
-                        active_info.driver_hint = "WinUSB (Direct HCI active)".into();
+                        active_info.driver_hint = if cfg!(target_os = "linux") {
+                            "Linux HCI_CHANNEL_USER (Direct HCI active)".into()
+                        } else {
+                            "WinUSB (Direct HCI active)".into()
+                        };
                         adapters.insert(0, active_info);
                     }
                 }
@@ -359,6 +380,9 @@ impl WorkerState {
             live: BTreeMap::new(),
             reconnect_ms: HashMap::new(),
         });
+        // Update cached adapter list immediately so Settings reflects the active
+        // Direct HCI state ("Instant Wake ready" + Restore button) without waiting.
+        self.refresh_adapters();
     }
 
     fn stop_session(&mut self, sleep_controllers: bool) {
@@ -440,6 +464,22 @@ impl WorkerState {
                 }
             }
         }
+        let raw_outputs = self.virtual_pads.take_raw_hid_outputs();
+        if !raw_outputs.is_empty()
+            && let Some(session) = self.active.as_mut()
+        {
+            for (key, report) in raw_outputs {
+                if let Some(addr_str) = key.strip_prefix("direct-hci:")
+                    && let Some(addr) = BdAddr::parse(addr_str)
+                    && let Err(err) =
+                        session
+                            .host
+                            .send_raw_hid_output(session.transport.as_mut(), addr, &report)
+                {
+                    tracing::warn!(addr = %addr, error = %err, "Direct HCI raw HID output failed");
+                }
+            }
+        }
     }
 
     fn handle_command(&mut self, cmd: DirectHciCommand) {
@@ -461,6 +501,7 @@ impl WorkerState {
                 } else {
                     self.stop_session(sleep_on_stop);
                 }
+                self.probed = true;
             }
             DirectHciCommand::Start {
                 adapter_id,
@@ -584,6 +625,9 @@ impl WorkerState {
             DirectHciCommand::RestoreWindowsBluetooth { instance_id } => {
                 self.run_windows_driver_op(false, &instance_id);
             }
+            DirectHciCommand::SetupLinuxVirtualDevices => {
+                self.run_linux_udev_setup();
+            }
             DirectHciCommand::DismissError => {
                 self.error = None;
             }
@@ -625,10 +669,80 @@ impl WorkerState {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            if bind_winusb {
+                self.push_log(format!("Preparing {instance_id} for Direct HCI..."));
+                match super::transport_linux::run_linux_setup(instance_id) {
+                    Ok(result) => {
+                        self.push_log(result.message.clone());
+                        if result.needs_relaunch {
+                            self.notice = Some(format!(
+                                "{} Restarting JoyPair to activate Direct HCI permissions...",
+                                result.message
+                            ));
+                            self.needs_relaunch = true;
+                        } else {
+                            self.notice = Some(result.message);
+                            std::thread::sleep(Duration::from_millis(300));
+                            self.refresh_adapters();
+                            if self.auto_run {
+                                self.next_auto_probe = Instant::now();
+                                self.try_auto_start();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.push_log(format!("Direct HCI setup failed: {error}"));
+                        self.error = Some(error);
+                        self.refresh_adapters();
+                    }
+                }
+            } else {
+                self.preferred_adapter_id = None;
+                self.push_log(format!("Restoring {instance_id} to BlueZ (power on)..."));
+                match super::transport_linux::run_linux_restore(instance_id) {
+                    Ok(msg) => {
+                        self.push_log(msg.clone());
+                        self.notice = Some(msg);
+                        std::thread::sleep(Duration::from_millis(300));
+                        self.refresh_adapters();
+                    }
+                    Err(error) => {
+                        self.push_log(format!("Restore BlueZ failed: {error}"));
+                        self.error = Some(error);
+                        self.refresh_adapters();
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (bind_winusb, instance_id);
-            self.error = Some("WinUSB driver binding is Windows-only.".into());
+            self.error = Some("Adapter driver switching is supported on Windows and Linux.".into());
+        }
+    }
+
+    fn run_linux_udev_setup(&mut self) {
+        self.error = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.push_log("Setting up /dev/uhid & /dev/uinput access (Polkit)...");
+            match super::transport_linux::run_linux_udev_setup() {
+                Ok(msg) => {
+                    self.push_log(msg.clone());
+                    self.notice = Some(msg);
+                    self.sync_virtual_pads();
+                }
+                Err(error) => {
+                    self.push_log(format!("Virtual controller permission setup failed: {error}"));
+                    self.error = Some(error);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.error = Some("udev setup is Linux-only.".into());
         }
     }
 
@@ -640,16 +754,37 @@ impl WorkerState {
             return false;
         }
         self.refresh_adapters();
+        let matches_pref = |a: &AdapterInfo, pref: &str| {
+            a.id.eq_ignore_ascii_case(pref)
+                || (a.vid != 0
+                    && format!("{:04x}:{:04x}", a.vid, a.pid).eq_ignore_ascii_case(pref))
+        };
+        let linux_can_reclaim = {
+            #[cfg(target_os = "linux")]
+            {
+                super::transport_linux::has_cap_net_admin()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        };
         let ready_id = if let Some(pref) = &self.preferred_adapter_id {
             self.adapters
                 .iter()
-                .find(|a| a.direct_ready && &a.id == pref)
+                .find(|a| (a.direct_ready || linux_can_reclaim) && matches_pref(a, pref))
+                .or_else(|| {
+                    self.adapters
+                        .iter()
+                        .find(|a| a.direct_ready && a.is_external == Some(true))
+                })
                 .or_else(|| self.adapters.iter().find(|a| a.direct_ready))
                 .map(|a| a.id.clone())
         } else {
             self.adapters
                 .iter()
-                .find(|a| a.direct_ready)
+                .find(|a| a.direct_ready && a.is_external == Some(true))
+                .or_else(|| self.adapters.iter().find(|a| a.direct_ready))
                 .map(|a| a.id.clone())
         };
         let Some(adapter_id) = ready_id else {
@@ -703,12 +838,16 @@ impl WorkerState {
 
         let events: Vec<DirectHciEvent> = session.host.drain_events().collect();
         if events.is_empty() {
+            if self.settings.virtual_gamepad || self.settings.dsu_server {
+                self.sync_virtual_pads();
+            }
             return timer_changed;
         }
 
         let mut logs_to_push = Vec::new();
         let mut new_notice = None;
         let mut pads_dirty = false;
+        let mut raw_reports: Vec<(BdAddr, ControllerKind, Vec<u8>)> = Vec::new();
 
         for event in events {
             match event {
@@ -796,6 +935,10 @@ impl WorkerState {
                     apply_parsed_report(entry, report);
                     pads_dirty = true;
                 }
+                DirectHciEvent::RawHidReport { addr, kind, report } => {
+                    raw_reports.push((addr, kind, report));
+                    pads_dirty = true;
+                }
                 DirectHciEvent::PairingStored { addr, kind } => {
                     let label = kind.map_or("Controller", ControllerKind::label);
                     logs_to_push.push(format!(
@@ -817,6 +960,21 @@ impl WorkerState {
         for line in logs_to_push {
             self.push_log(line);
         }
+        if !raw_reports.is_empty() && self.settings.virtual_gamepad {
+            let kind_setting = self.settings.virtual_gamepad_kind;
+            for (addr, kind, report) in raw_reports {
+                let key = format!("direct-hci:{addr}");
+                let uniq = addr.to_string();
+                self.virtual_pads.push_raw_hid_report(
+                    true,
+                    kind_setting,
+                    &key,
+                    kind,
+                    &uniq,
+                    &report,
+                );
+            }
+        }
         if pads_dirty || self.settings.dsu_server || self.settings.virtual_gamepad {
             self.sync_virtual_pads();
         }
@@ -826,7 +984,9 @@ impl WorkerState {
     fn build_snapshot(&self) -> DirectHciSnapshot {
         let mut snap = DirectHciSnapshot::initial(self.settings);
         snap.auto_run = self.auto_run;
+        snap.probed = self.probed;
         snap.driver_busy = self.driver_busy;
+        snap.needs_relaunch = self.needs_relaunch;
         snap.adapters = self.adapters.clone();
         snap.driver_available = self.virtual_pads.driver_available();
         snap.dsu_status = self.virtual_pads.dsu_status();
@@ -884,6 +1044,7 @@ fn run_worker(
     publish(&shared, state.build_snapshot());
 
     let mut last_publish = Instant::now();
+    let mut last_idle_adapter_refresh = Instant::now();
     loop {
         if state.active.is_some() {
             let mut changed = false;
@@ -912,10 +1073,9 @@ fn run_worker(
             {
                 changed = true;
             }
-            if changed && last_publish.elapsed() >= Duration::from_millis(16) {
-                publish(&shared, state.build_snapshot());
-                last_publish = Instant::now();
-            } else if changed && state.active.is_none() {
+            if changed
+                && (last_publish.elapsed() >= Duration::from_millis(16) || state.active.is_none())
+            {
                 publish(&shared, state.build_snapshot());
                 last_publish = Instant::now();
             }
@@ -930,6 +1090,16 @@ fn run_worker(
                     if state.try_auto_start() {
                         publish(&shared, state.build_snapshot());
                         last_publish = Instant::now();
+                    } else if cfg!(target_os = "linux")
+                        && last_idle_adapter_refresh.elapsed() >= Duration::from_secs(2)
+                    {
+                        last_idle_adapter_refresh = Instant::now();
+                        let prev = state.adapters.clone();
+                        state.refresh_adapters();
+                        if state.adapters != prev {
+                            publish(&shared, state.build_snapshot());
+                            last_publish = Instant::now();
+                        }
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -945,11 +1115,17 @@ fn dispatch_cmd(
 ) {
     let is_driver_op = matches!(
         cmd,
-        DirectHciCommand::BindWinUsb { .. } | DirectHciCommand::RestoreWindowsBluetooth { .. }
+        DirectHciCommand::BindWinUsb { .. }
+            | DirectHciCommand::RestoreWindowsBluetooth { .. }
+            | DirectHciCommand::SetupLinuxVirtualDevices
     );
     if is_driver_op {
         state.driver_busy = true;
-        state.notice = Some("Switching USB driver (approve UAC if prompted)...".into());
+        state.notice = Some(if cfg!(target_os = "linux") {
+            "Applying system setup (approve Polkit password prompt if shown)...".into()
+        } else {
+            "Switching USB driver (approve UAC if prompted)...".into()
+        });
         publish(shared, state.build_snapshot());
     }
     state.handle_command(cmd);

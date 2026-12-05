@@ -3,8 +3,10 @@
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod auto_repair;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod radios;
 #[cfg(windows)]
@@ -57,7 +59,11 @@ impl fmt::Display for AdapterState {
         match self {
             Self::Checking => f.write_str("Checking Bluetooth radio"),
             Self::On => f.write_str("Bluetooth on"),
-            Self::Off => f.write_str("Bluetooth off. Turn on Bluetooth in Windows."),
+            Self::Off => f.write_str(if cfg!(target_os = "linux") {
+                "Bluetooth off. Turn on Bluetooth in system settings."
+            } else {
+                "Bluetooth off. Turn on Bluetooth in Windows."
+            }),
             Self::Disabled => f.write_str(
                 "Bluetooth disabled. Check the hardware switch, airplane mode, or device policy.",
             ),
@@ -69,7 +75,7 @@ impl fmt::Display for AdapterState {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) fn aggregate_adapter_states(states: &[AdapterState]) -> AdapterState {
     if states.iter().any(AdapterState::allows_mutation) {
         return AdapterState::On;
@@ -156,17 +162,22 @@ pub struct Snapshot {
     pub auto_repair_phase: AutoRepairPhase,
     /// Device ID with a pending pairing or removal operation.
     pub busy: Option<String>,
+    /// Remaining seconds in an active bounded "+ Pair Joy-Con" auto-pair window.
+    pub pairing_seconds_left: Option<u32>,
+    /// Linux BlueZ Fast Page Scan (`fast-connectable`) status on the active adapter:
+    /// `Some(true)` = enabled, `Some(false)` = supported but not yet enabled, `None` = N/A.
+    pub bluez_fast_connectable: Option<bool>,
 }
 
-// The Windows default is supported=true, unlike a derived boolean default.
+// The Windows/Linux default is supported=true, unlike a derived boolean default.
 #[allow(clippy::derivable_impls)]
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
             devices: Vec::new(),
             scanning: false,
-            supported: cfg!(windows),
-            adapter: if cfg!(windows) {
+            supported: cfg!(any(windows, target_os = "linux")),
+            adapter: if cfg!(any(windows, target_os = "linux")) {
                 AdapterState::Checking
             } else {
                 AdapterState::Unavailable
@@ -175,6 +186,8 @@ impl Default for Snapshot {
             auto_pair_any: false,
             auto_repair_phase: AutoRepairPhase::Off,
             busy: None,
+            pairing_seconds_left: None,
+            bluez_fast_connectable: None,
         }
     }
 }
@@ -182,11 +195,18 @@ impl Default for Snapshot {
 #[derive(Clone, Debug)]
 pub enum Command {
     Scan,
+    /// Open a bounded auto-pairing window (in seconds) that discovers and pairs
+    /// any Joy-Con in SYNC mode without manual clicks.
+    BeginPairingWindow(u64),
+    /// Close an active auto-pairing window early.
+    CancelPairingWindow,
     /// The caller must obtain informed consent before enabling automatic removal.
     SetAutoRepair(bool),
     /// The caller enables pairing any discovered unpaired Joy-Con in pairing mode.
     SetAutoPairAny(bool),
     Pair(String),
+    /// Disconnect an active Bluetooth link (puts a connected Joy-Con to sleep on Linux BlueZ).
+    Disconnect(String),
     /// The caller must obtain explicit confirmation before sending this command.
     Unpair(String),
 }
@@ -210,7 +230,7 @@ impl BluetoothService {
     }
 
     pub fn start_with_auto_scan(auto_scan: bool) -> Self {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = auto_scan;
         let (commands, command_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
@@ -226,12 +246,24 @@ impl BluetoothService {
                 "Couldn't start Bluetooth worker: {error}"
             )));
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        if let Err(error) = std::thread::Builder::new()
+            .name("joypair-bluetooth".into())
+            .spawn({
+                let event_tx = event_tx.clone();
+                move || linux::run(command_rx, event_tx, auto_scan)
+            })
+        {
+            let _ = event_tx.send(Event::Error(format!(
+                "Couldn't start Linux BlueZ Bluetooth worker: {error}"
+            )));
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             drop(command_rx);
             let _ = event_tx.send(Event::Snapshot(Snapshot::default()));
             let _ = event_tx.send(Event::Notice(
-                "Bluetooth pairing is available on Windows only.".into(),
+                "Bluetooth pairing is available on Windows and Linux.".into(),
             ));
         }
         Self { commands, events }
@@ -248,7 +280,7 @@ impl BluetoothService {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) fn joycon_side(name: &str) -> Option<Side> {
     match name.trim() {
         "Joy-Con (L)" => Some(Side::Left),
@@ -258,7 +290,7 @@ pub(crate) fn joycon_side(name: &str) -> Option<Side> {
 }
 
 /// Normalize a complete Bluetooth address, never a substring of an interface ID.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) fn normalize_address(value: &str) -> Option<String> {
     let value = value.trim();
     let value = value
@@ -280,7 +312,7 @@ pub(crate) fn normalize_address(value: &str) -> Option<String> {
 
 /// Classic AEP IDs encode the remote address after the final hyphen. Parse
 /// only the complete suffix, never an address-looking substring from a path.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) fn address_from_id(id: &str) -> Option<String> {
     if !id.starts_with("Bluetooth#Bluetooth") {
         return None;
@@ -348,7 +380,7 @@ mod tests {
         assert!(
             AdapterState::Off
                 .to_string()
-                .contains("Turn on Bluetooth in Windows")
+                .contains("Turn on Bluetooth in")
         );
         assert!(
             AdapterState::Unknown("Access denied".into())
@@ -448,7 +480,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     #[test]
     fn unsupported_service_is_explicit_and_nonblocking() {
         let service = BluetoothService::start();

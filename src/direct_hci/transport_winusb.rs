@@ -128,6 +128,7 @@ pub fn enumerate_adapters() -> Result<Vec<AdapterInfo>, String> {
             let label = get_reg_string(dev_info, &dev_data, SPDRP_FRIENDLYNAME)
                 .or_else(|| get_reg_string(dev_info, &dev_data, SPDRP_DEVICEDESC))
                 .unwrap_or_else(|| format!("USB Bluetooth {:04X}:{:04X}", vid, pid));
+            let is_external = get_is_removable(dev_info, &dev_data);
 
             if service.eq_ignore_ascii_case("BTHUSB") {
                 adapters.push(AdapterInfo {
@@ -137,6 +138,7 @@ pub fn enumerate_adapters() -> Result<Vec<AdapterInfo>, String> {
                     vid,
                     pid,
                     direct_ready: false,
+                    is_external,
                     driver_hint: "Windows Bluetooth (BTHUSB)".into(),
                 });
             } else if service.eq_ignore_ascii_case("WinUSB") {
@@ -174,6 +176,7 @@ pub fn enumerate_adapters() -> Result<Vec<AdapterInfo>, String> {
                         vid,
                         pid,
                         direct_ready: true,
+                        is_external,
                         driver_hint: "WinUSB (Direct HCI ready)".into(),
                     });
                 } else if label.to_ascii_lowercase().contains("bluetooth")
@@ -194,6 +197,7 @@ pub fn enumerate_adapters() -> Result<Vec<AdapterInfo>, String> {
                         vid,
                         pid,
                         direct_ready: false,
+                        is_external,
                         driver_hint: hint,
                     });
                 }
@@ -244,6 +248,7 @@ pub fn enumerate_adapters() -> Result<Vec<AdapterInfo>, String> {
                 let label = get_reg_string(bt_set, &dev_data, SPDRP_FRIENDLYNAME)
                     .or_else(|| get_reg_string(bt_set, &dev_data, SPDRP_DEVICEDESC))
                     .unwrap_or_else(|| format!("USB Bluetooth {:04X}:{:04X}", vid, pid));
+                let is_external = get_is_removable(bt_set, &dev_data);
                 adapters.push(AdapterInfo {
                     id: inst.clone(),
                     instance_id: Some(inst),
@@ -251,13 +256,43 @@ pub fn enumerate_adapters() -> Result<Vec<AdapterInfo>, String> {
                     vid,
                     pid,
                     direct_ready: false,
+                    is_external,
                     driver_hint: "Windows Bluetooth (standby — another BT radio is active)".into(),
                 });
             }
             let _ = SetupDiDestroyDeviceInfoList(bt_set);
         }
     }
+    super::sort_adapters(&mut adapters);
     Ok(adapters)
+}
+
+unsafe fn get_is_removable(
+    dev_info: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+    dev_data: &SP_DEVINFO_DATA,
+) -> Option<bool> {
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        SPDRP_CAPABILITIES, SetupDiGetDeviceRegistryPropertyW,
+    };
+    const CM_DEVCAP_REMOVABLE: u32 = 0x0000_0004;
+    let mut caps = [0u8; 4];
+    let mut required = 0u32;
+    let ok = unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            dev_info,
+            dev_data,
+            SPDRP_CAPABILITIES,
+            None,
+            Some(&mut caps),
+            Some(&mut required),
+        )
+        .is_ok()
+    };
+    if ok && required >= 4 {
+        Some((u32::from_le_bytes(caps) & CM_DEVCAP_REMOVABLE) != 0)
+    } else {
+        None
+    }
 }
 
 unsafe fn get_interface_path(
