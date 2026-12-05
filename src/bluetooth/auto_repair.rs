@@ -21,6 +21,7 @@ pub(super) struct Observation {
     pub present: Option<bool>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CandidateDecision {
     pub id: String,
@@ -31,9 +32,11 @@ pub(super) struct CandidateDecision {
     pub reason: &'static str,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) struct SyncRefresh {
     last: Option<Instant>,
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 impl SyncRefresh {
     pub(super) fn new() -> Self {
         Self { last: None }
@@ -190,6 +193,7 @@ impl AutoRepair {
 
     /// Keep a manually paired controller from being removed again before
     /// Windows reports the link that the pairing just created.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn protect(&mut self, id: &str, observations: &[Observation]) {
         let Some(observation) = observations.iter().find(|o| o.device.id == id) else {
             return;
@@ -202,9 +206,11 @@ impl AutoRepair {
     pub(super) fn token_step(token: Token) -> Step {
         token.step
     }
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn is_current(&self, token: Token) -> bool {
         self.active() && token.generation == self.generation
     }
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn pair_candidate_is_current(
         &self,
         token: Token,
@@ -220,6 +226,7 @@ impl AutoRepair {
         select_candidate(target, observations).is_some_and(|candidate| candidate.device.id == id)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn candidate_decisions(
         &self,
         observations: &[Observation],
@@ -290,6 +297,7 @@ impl AutoRepair {
     }
 
     /// True while discovery should keep refreshing for a SYNC-mode appearance.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn wants_sync_polling(&self) -> bool {
         self.active() && (self.auto_pair_any || !self.pending_sync.is_empty())
     }

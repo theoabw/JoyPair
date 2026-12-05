@@ -2,7 +2,7 @@
 use joypair::bluetooth::{BluetoothService, Command, Event, Snapshot};
 use std::time::{Duration, Instant};
 
-const HELP: &str = "JoyPair CLI\n\n  joypair-cli scan [--seconds 15]\n  joypair-cli watch\n  joypair-cli pair \"<device-id>\" [--seconds 60]\n  joypair-cli remove \"<device-id>\" --confirm [--seconds 60]\n  joypair-cli input [--seconds 30] [--virtual]\n  joypair-cli direct adapters\n  joypair-cli direct bind [--adapter <id-or-vid:pid>]\n  joypair-cli direct restore [--adapter <id-or-vid:pid>]\n  joypair-cli direct run [--pair] [--virtual] [--seconds 0] [--adapter <id>] [--sleep-on-exit]\n\nHold the controller's small SYNC button until its LEDs cycle, then scan.\nCopy the full device ID printed by scan. Pairing may show Windows consent.\nRemove forgets the saved pairing and requires --confirm.\ninput reads live HID reports; --virtual also creates an Xbox 360 controller.\ndirect runs the pure-Rust WinUSB (Windows) / HCI_CHANNEL_USER (Linux) host\n  for fast (~270 ms) normal-button Joy-Con wakes without OS role-switch bugs.\nVirtual gamepads need the separately installed ViGEmBus driver.\n";
+const HELP: &str = "JoyPair CLI\n\n  joypair-cli scan [--seconds 15]\n  joypair-cli watch\n  joypair-cli pair \"<device-id>\" [--seconds 60]\n  joypair-cli remove \"<device-id>\" --confirm [--seconds 60]\n  joypair-cli input [--seconds 30] [--virtual] [--virtual-kind switch|xbox360|ds4] [--dsu]\n  joypair-cli direct adapters\n  joypair-cli direct bind [--adapter <id-or-vid:pid>]\n  joypair-cli direct restore [--adapter <id-or-vid:pid>]\n  joypair-cli direct run [--pair] [--virtual] [--virtual-kind switch|xbox360|ds4] [--dsu] [--seconds 0] [--adapter <id>] [--sleep-on-exit]\n\nHold the controller's small SYNC button until its LEDs cycle, then scan.\nCopy the full device ID printed by scan.\nRemove forgets the saved pairing and requires --confirm.\ninput reads live HID reports; --virtual also creates a virtual controller.\ndirect runs the pure-Rust WinUSB (Windows) / HCI_CHANNEL_USER (Linux) host\n  for fast (~270 ms) normal-button Joy-Con wakes.\nOn Linux, --virtual defaults to native Switch HID (/dev/uhid) for real Steam/SDL\n  Joy-Con detection and raw HD Rumble; use --virtual-kind xbox360 or ds4 as needed.\n";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
@@ -10,6 +10,8 @@ struct Options {
     id: Option<String>,
     seconds: u64,
     virtual_gamepad: bool,
+    virtual_kind: joypair::config::VirtualGamepadKind,
+    dsu_server: bool,
     direct_subaction: Option<String>,
     direct_pair: bool,
     direct_sleep_on_exit: bool,
@@ -37,6 +39,8 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
         }
         let mut seconds = 0u64; // 0 = run until Ctrl+C
         let mut virtual_gamepad = false;
+        let mut virtual_kind = joypair::config::VirtualGamepadKind::default();
+        let mut dsu_server = false;
         let mut direct_pair = false;
         let mut direct_sleep_on_exit = false;
         let mut adapter = None;
@@ -45,6 +49,16 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
             match args[index].as_str() {
                 "--pair" if sub == "run" => direct_pair = true,
                 "--virtual" if sub == "run" => virtual_gamepad = true,
+                "--dsu" if sub == "run" => dsu_server = true,
+                "--virtual-kind" if sub == "run" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or("--virtual-kind requires `switch`, `xbox360`, or `ds4`.")?;
+                    virtual_kind = joypair::config::VirtualGamepadKind::parse(value)
+                        .ok_or("Invalid --virtual-kind (use `switch`, `xbox360`, or `ds4`).")?;
+                    virtual_gamepad = true;
+                }
                 "--sleep-on-exit" if sub == "run" => direct_sleep_on_exit = true,
                 "--adapter" if matches!(sub.as_str(), "run" | "bind" | "restore") => {
                     index += 1;
@@ -71,6 +85,8 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
             id: None,
             seconds,
             virtual_gamepad,
+            virtual_kind,
+            dsu_server,
             direct_subaction: Some(sub.clone()),
             direct_pair,
             direct_sleep_on_exit,
@@ -98,6 +114,8 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
     };
     let mut confirmed = false;
     let mut virtual_gamepad = false;
+    let mut virtual_kind = joypair::config::VirtualGamepadKind::default();
+    let mut dsu_server = false;
     while index < args.len() {
         match args[index].as_str() {
             "--seconds" if action != "watch" => {
@@ -113,13 +131,23 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
             }
             "--confirm" if action == "remove" => confirmed = true,
             "--virtual" if action == "input" => virtual_gamepad = true,
+            "--dsu" if action == "input" => dsu_server = true,
+            "--virtual-kind" if action == "input" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or("--virtual-kind requires `switch`, `xbox360`, or `ds4`.")?;
+                virtual_kind = joypair::config::VirtualGamepadKind::parse(value)
+                    .ok_or("Invalid --virtual-kind (use `switch`, `xbox360`, or `ds4`).")?;
+                virtual_gamepad = true;
+            }
             other => return Err(format!("Unexpected argument: {other}")),
         }
         index += 1;
     }
     if action == "remove" && !confirmed {
         return Err(
-            "Removal forgets the Windows pairing. Add --confirm to explicitly authorize it.".into(),
+            "Removal forgets the saved pairing. Add --confirm to explicitly authorize it.".into(),
         );
     }
     Ok(Some(Options {
@@ -127,6 +155,8 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
         id,
         seconds,
         virtual_gamepad,
+        virtual_kind,
+        dsu_server,
         direct_subaction: None,
         direct_pair: false,
         direct_sleep_on_exit: false,
@@ -140,6 +170,8 @@ fn run_input(options: Options) -> Result<(), String> {
     let settings = InputSettings {
         monitoring: true,
         virtual_gamepad: options.virtual_gamepad,
+        virtual_gamepad_kind: options.virtual_kind,
+        dsu_server: options.dsu_server,
         ..InputSettings::default()
     };
     let service = InputService::start(settings);
@@ -227,9 +259,9 @@ fn print_snapshot(snapshot: &Snapshot) {
     );
     for device in &snapshot.devices {
         let link = match device.bluetooth_connected {
-            Some(true) => "Windows Bluetooth link: connected",
-            Some(false) => "Windows Bluetooth link: disconnected",
-            None => "Windows Bluetooth link: unknown",
+            Some(true) => "Bluetooth link: connected",
+            Some(false) => "Bluetooth link: disconnected",
+            None => "Bluetooth link: unknown",
         };
         println!(
             "{} | {} | {} | {}\n  ID: {}",
@@ -263,9 +295,14 @@ fn run_direct(options: Options) -> Result<(), String> {
             }
             println!("Detected Bluetooth adapters ({}):", adapters.len());
             for (i, a) in adapters.iter().enumerate() {
+                let kind_tag = match a.is_external {
+                    Some(true) => " [external]",
+                    Some(false) => " [built-in]",
+                    None => "",
+                };
                 println!(
-                    "  [{}] {} | {:04X}:{:04X} | ready={} | {}\n      id: {}",
-                    i, a.label, a.vid, a.pid, a.direct_ready, a.driver_hint, a.id
+                    "  [{}] {}{} | {:04X}:{:04X} | ready={} | {}\n      id: {}",
+                    i, a.label, kind_tag, a.vid, a.pid, a.direct_ready, a.driver_hint, a.id
                 );
                 if let Some(inst) = &a.instance_id {
                     println!("      instance: {inst}");
@@ -320,12 +357,37 @@ fn run_direct(options: Options) -> Result<(), String> {
                 println!("{}", res.message);
                 Ok(())
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
             {
-                Err("`direct bind` and `direct restore` are Windows WinUSB helpers. On Linux, use `sudo hciconfig hci0 down` before `direct run`.".into())
+                let bind = options.direct_subaction.as_deref() == Some("bind");
+                let adapters = direct_hci::list_adapters()?;
+                let chosen = if let Some(wanted) = options.adapter.as_deref() {
+                    adapters
+                        .into_iter()
+                        .find(|a| {
+                            a.id.eq_ignore_ascii_case(wanted)
+                                || format!("{:04x}:{:04x}", a.vid, a.pid)
+                                    .eq_ignore_ascii_case(wanted)
+                        })
+                        .ok_or_else(|| format!("No Linux Bluetooth adapter matching '{wanted}' found."))?
+                } else {
+                    adapters
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| "No Linux Bluetooth adapters found under /sys/class/bluetooth.".to_string())?
+                };
+                let msg = direct_hci::transport_linux::set_adapter_power(&chosen.id, !bind)?;
+                println!("{msg}");
+                Ok(())
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            {
+                Err("`direct bind` and `direct restore` are supported on Windows and Linux.".into())
             }
         }
         Some("run") => {
+            use joypair::input::encode_hd_rumble;
+
             let (mut transport, info) = direct_hci::open_transport(options.adapter.as_deref())?;
             println!(
                 "Direct HCI opened: {} ({:04X}:{:04X})",
@@ -340,13 +402,16 @@ fn run_direct(options: Options) -> Result<(), String> {
             let settings = InputSettings {
                 monitoring: true,
                 virtual_gamepad: options.virtual_gamepad,
+                virtual_gamepad_kind: options.virtual_kind,
+                dsu_server: options.dsu_server,
                 ..InputSettings::default()
             };
             let mut pads = VirtualGamepadSink::new();
-            if options.virtual_gamepad && !pads.driver_available() {
-                if let Some(err) = pads.error() {
-                    println!("Warning: {err}");
-                }
+            if options.virtual_gamepad
+                && !pads.driver_available()
+                && let Some(err) = pads.error()
+            {
+                println!("Warning: {err}");
             }
             let mut controllers: BTreeMap<direct_hci::BdAddr, ControllerInput> = BTreeMap::new();
             let start = Instant::now();
@@ -380,7 +445,7 @@ fn run_direct(options: Options) -> Result<(), String> {
                                 println!("Connected: {} ({addr}).", kind.label());
                             }
                             controllers.entry(addr).or_insert_with(|| ControllerInput {
-                                key: format!("direct-{addr}"),
+                                key: format!("direct-hci:{addr}"),
                                 kind,
                                 link: Link::Bluetooth,
                                 battery: 0,
@@ -405,7 +470,7 @@ fn run_direct(options: Options) -> Result<(), String> {
                         }
                         DirectHciEvent::InputReport { addr, kind, report } => {
                             let entry = controllers.entry(addr).or_insert_with(|| ControllerInput {
-                                key: format!("direct-{addr}"),
+                                key: format!("direct-hci:{addr}"),
                                 kind,
                                 link: Link::Bluetooth,
                                 battery: 0,
@@ -418,12 +483,41 @@ fn run_direct(options: Options) -> Result<(), String> {
                             entry.kind = kind;
                             apply_parsed_report(entry, report);
                         }
+                        DirectHciEvent::RawHidReport { addr, kind, report } => {
+                            if options.virtual_gamepad {
+                                let key = format!("direct-hci:{addr}");
+                                let uniq = addr.to_string();
+                                pads.push_raw_hid_report(
+                                    true,
+                                    settings.virtual_gamepad_kind,
+                                    &key,
+                                    kind,
+                                    &uniq,
+                                    &report,
+                                );
+                            }
+                        }
                         DirectHciEvent::Log(msg) => println!("{msg}"),
                     }
                 }
 
                 let list: Vec<ControllerInput> = controllers.values().cloned().collect();
                 pads.sync(options.virtual_gamepad, &settings, &list);
+
+                for (key, motors) in pads.take_rumble_updates() {
+                    if let Some(addr_str) = key.strip_prefix("direct-hci:")
+                        && let Some(addr) = direct_hci::BdAddr::parse(addr_str)
+                    {
+                        let _ = host.send_rumble(transport.as_mut(), addr, encode_hd_rumble(motors));
+                    }
+                }
+                for (key, report) in pads.take_raw_hid_outputs() {
+                    if let Some(addr_str) = key.strip_prefix("direct-hci:")
+                        && let Some(addr) = direct_hci::BdAddr::parse(addr_str)
+                    {
+                        let _ = host.send_raw_hid_output(transport.as_mut(), addr, &report);
+                    }
+                }
 
                 if !list.is_empty() && last_print.elapsed() >= Duration::from_secs(1) {
                     last_print = Instant::now();
@@ -464,8 +558,8 @@ fn execute(options: Options) -> Result<(), String> {
     if options.action == "direct" {
         return run_direct(options);
     }
-    if !cfg!(windows) {
-        return Err("JoyPair native Windows Bluetooth operations require Windows 11. On Linux, use `joypair-cli direct adapters` / `joypair-cli direct run`.".into());
+    if !cfg!(any(windows, target_os = "linux")) {
+        return Err("JoyPair Bluetooth operations require Windows 11 or Linux.".into());
     }
     if options.action == "input" {
         return run_input(options);
@@ -491,7 +585,7 @@ fn execute(options: Options) -> Result<(), String> {
             match event {
                 Event::Snapshot(snapshot) => {
                     if !snapshot.supported {
-                        return Err("Windows Bluetooth backend is unavailable.".into());
+                        return Err("Bluetooth backend is unavailable.".into());
                     }
                     if command.is_some()
                         && snapshot
@@ -529,6 +623,10 @@ fn execute(options: Options) -> Result<(), String> {
                 }
                 Event::Error(error) => return Err(error),
                 Event::Notice(message) => println!("{message}"),
+                #[cfg(target_os = "linux")]
+                Event::BluezBondRemoved(address) => println!("Removed old BlueZ pairing for {address}."),
+                #[cfg(target_os = "linux")]
+                Event::NewBluezPairing(_) => {}
             }
         }
         if options.action != "watch" && start.elapsed() >= Duration::from_secs(options.seconds) {
@@ -536,7 +634,7 @@ fn execute(options: Options) -> Result<(), String> {
                 Err(if command.is_some() {
                     "The requested controller wasn't discovered before the deadline. Wake it, scan again, and copy its current full ID.".into()
                 } else {
-                    "The CLI observation deadline expired. Pairing outcome may still be pending in Windows; scan again before retrying. No pairing was automatically removed.".into()
+                    "The CLI observation deadline expired. Pairing outcome may still be pending; scan again before retrying. No pairing was automatically removed.".into()
                 })
             } else {
                 Ok(())
@@ -550,6 +648,10 @@ fn execute(options: Options) -> Result<(), String> {
 fn main() -> std::process::ExitCode {
     #[cfg(windows)]
     if let Some(code) = joypair::direct_hci::driver_winusb::maybe_handle_internal_cli_args() {
+        return std::process::ExitCode::from(code as u8);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(code) = joypair::direct_hci::transport_linux::maybe_handle_internal_cli_args() {
         return std::process::ExitCode::from(code as u8);
     }
 
@@ -608,6 +710,8 @@ mod tests {
                 id: Some("Bluetooth id".into()),
                 seconds: 90,
                 virtual_gamepad: false,
+                virtual_kind: joypair::config::VirtualGamepadKind::default(),
+                dsu_server: false,
                 direct_subaction: None,
                 direct_pair: false,
                 direct_sleep_on_exit: false,

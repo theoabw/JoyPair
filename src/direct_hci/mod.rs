@@ -127,7 +127,24 @@ pub struct AdapterInfo {
     /// True if already bound to a direct-access transport (WinUSB on Windows,
     /// `HCI_CHANNEL_USER`-capable on Linux).
     pub direct_ready: bool,
+    /// `Some(true)` for a removable external USB dongle, `Some(false)` for a
+    /// built-in/fixed motherboard radio, `None` when the OS doesn't report it.
+    pub is_external: Option<bool>,
     pub driver_hint: String,
+}
+
+/// Order adapters so ready external dongles come first, followed by other
+/// external dongles, unknown-topology adapters, and built-in radios last.
+pub fn sort_adapters(adapters: &mut [AdapterInfo]) {
+    fn key(info: &AdapterInfo) -> (bool, u8, &str) {
+        let ext_rank = match info.is_external {
+            Some(true) => 0u8,
+            None => 1u8,
+            Some(false) => 2u8,
+        };
+        (!info.direct_ready, ext_rank, info.id.as_str())
+    }
+    adapters.sort_by(|a, b| key(a).cmp(&key(b)));
 }
 
 /// High-level events emitted by `HciHost` to the CLI, UI, or virtual gamepad sink.
@@ -153,6 +170,14 @@ pub enum DirectHciEvent {
         addr: BdAddr,
         kind: ControllerKind,
         report: ParsedReport,
+    },
+    /// Raw Bluetooth HID Interrupt input report (`0xA1` prefix stripped) once
+    /// initial Joy-Con setup has finished. Used on Linux `/dev/uhid` to expose
+    /// authentic Switch Joy-Con / Pro Controller HID devices to Steam & SDL.
+    RawHidReport {
+        addr: BdAddr,
+        kind: ControllerKind,
+        report: Vec<u8>,
     },
     PairingStored {
         addr: BdAddr,
@@ -217,5 +242,34 @@ mod tests {
         assert!(!formatted.contains("AB"));
         assert!(!formatted.contains("171"));
         assert!(formatted.contains("REDACTED"));
+    }
+
+    #[test]
+    fn sort_adapters_prefers_external_dongles_over_builtin() {
+        let mut adapters = vec![
+            AdapterInfo {
+                id: "hci0".into(),
+                instance_id: Some("hci0".into()),
+                label: "Built-in Realtek".into(),
+                vid: 0x0BDA,
+                pid: 0x4853,
+                direct_ready: false,
+                is_external: Some(false),
+                driver_hint: "BlueZ".into(),
+            },
+            AdapterInfo {
+                id: "hci1".into(),
+                instance_id: Some("hci1".into()),
+                label: "ASUS USB-BT500".into(),
+                vid: 0x0B05,
+                pid: 0x190E,
+                direct_ready: false,
+                is_external: Some(true),
+                driver_hint: "BlueZ".into(),
+            },
+        ];
+        sort_adapters(&mut adapters);
+        assert_eq!(adapters[0].id, "hci1");
+        assert_eq!(adapters[1].id, "hci0");
     }
 }

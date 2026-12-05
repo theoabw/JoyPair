@@ -9,15 +9,15 @@
 <h1 align="center">JoyPair</h1>
 
 <p align="center">
-  Fast normal-button wake and pairing for Nintendo Switch Joy-Cons and Pro Controllers on Windows 11.<br>
-  Built in pure Rust with <a href="https://gpui.rs">GPUI</a> and a Direct HCI Bluetooth Classic engine.
+  Fast normal-button wake, pairing, and virtual controllers for Nintendo Switch Joy-Cons and Pro Controllers on Windows 11 and Linux.<br>
+  Built in pure Rust with <a href="https://gpui.rs">GPUI</a>, BlueZ / Windows Bluetooth, and a Direct HCI Bluetooth Classic engine.
 </p>
 
 <p align="center">
   <a href="https://github.com/theoabw/JoyPair/releases/latest"><img src="https://img.shields.io/github/v/release/theoabw/JoyPair?style=flat-square&color=5865F2&label=Download" alt="Latest Release"></a>
   <a href="https://github.com/theoabw/JoyPair/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/theoabw/JoyPair/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/theoabw/JoyPair?style=flat-square" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%2011-0078D4?style=flat-square" alt="Windows 11">
+  <img src="https://img.shields.io/badge/platform-Windows%2011%20%7C%20Linux-0078D4?style=flat-square" alt="Windows 11 | Linux">
 </p>
 
 <p align="center">
@@ -33,16 +33,23 @@
 
 Windows has a long-standing Bluetooth quirk where Joy-Cons pair fine once, go to sleep, and then refuse to wake back up on a normal button press on certain adapters (especially Realtek). JoyPair gives you two modes to choose from depending on your hardware and priorities:
 
-## Choosing a mode on Windows
+## Choosing a mode
 
-### Option 1: Instant Wake Mode (Direct HCI)
+### Linux
+
+- **Standard Bluetooth (BlueZ) (default on Linux):** Uses Linux's built-in BlueZ + `hid-nintendo` stack with zero adapter disruption so Bluetooth headphones, mice, and keyboards keep working. Includes a 60-second **+ Pair Joy-Con** auto-pair window (with proper SSP bonding, `Trusted`, and `Connectable`), one-click **Fast Page Scan (`fast-connectable`)** via Polkit so sleeping Joy-Cons wake on a normal button press, one-click **Disconnect**, Nintendo `/dev/hidraw` `uaccess` udev rules for live input preview & Steam Input, Cemuhook DSU, and optional `/dev/uinput` Xbox 360 or `/dev/uhid` DualShock 4 + Motion Sensors output.
+- **Instant Wake Mode (Direct HCI) (recommended when 2+ Bluetooth adapters are detected):** Claims one Bluetooth adapter over Linux `HCI_CHANNEL_USER` (one-click Polkit setup grants `CAP_NET_ADMIN` + `/dev/uhid` & `/dev/uinput` access, then reclaims automatically across restarts/reboots with zero prompts) for ~270 ms normal-button wakes, Sleep-on-Quit, and **Native Joy-Con (`/dev/uhid`)** passthrough (`057E:2006/2007/2009` with real Steam Joy-Con detection, native gyro, and raw Nintendo HD Rumble). Works on a single adapter if you don't use Bluetooth for other devices; otherwise a second adapter keeps BlueZ free for headphones, mice, and keyboards.
+
+### Windows 11
+
+#### Option 1: Instant Wake Mode (Direct HCI)
 
 Talks directly to a USB Bluetooth adapter over Microsoft's inbox `WinUSB.sys` driver instead of going through Windows `bthport.sys`. No Zadig, no test-signing, no custom kernel drivers, and no bundled proprietary firmware.
 
 - **Best for:** Reliable ~200 to 460 ms normal-button wakes on adapters where Windows drops sleeping Joy-Cons. Works best with a cheap dedicated USB Bluetooth dongle so your PC's built-in Bluetooth stays free for headphones and mice.
 - **Tradeoffs:** Because `WinUSB.sys` bypasses Windows' Bluetooth HID stack, Windows does not create native Nintendo Switch HID devices. Instead, JoyPair exposes your Joy-Cons as a virtual **Xbox 360** (default) or **DualShock 4 with 6-axis gyro** controller through ViGEmBus, plus an optional **Cemuhook DSU** motion server (UDP 26760) for emulators. You get working gyro and standard 2-motor rumble, but not Nintendo's fine frequency-swept HD Rumble waveforms, and games/Steam will show Xbox or PlayStation prompts instead of Joy-Con icons. See [docs/direct-hci-architecture.md](docs/direct-hci-architecture.md) for the full technical reasoning.
 
-### Option 2: Standard Windows Bluetooth Mode
+#### Option 2: Standard Windows Bluetooth Mode
 
 Leaves your drivers completely untouched and uses the normal Windows Bluetooth stack, with separate status for pairing, link state, and HID.
 
@@ -68,20 +75,23 @@ Direct HCI is still young. Here is what has actually been tested on real hardwar
 | --- | --- | --- | --- |
 | ASUS USB-BT500 (`0B05:190E`, Realtek RTL8761B) on Windows | Verified (4 Joy-Cons, ~350-460 ms wakes) | Verified | Tested (recommended) |
 | Built-in Realtek RTL8851BE (`0BDA:B850`) on Windows | Verified (~1.5 s dual pair, fast wakes) | Verified (`RTBTCore` v2 `DriverStore` loader) | Tested |
+| Built-in Realtek (`0BDA:4853`) on Linux (Arch + KDE Plasma 6 Wayland, BlueZ 5.88) | Verified (BlueZ `+ Pair Joy-Con`, `fast-connectable` normal-button wakes, `hid-nintendo` + `/dev/hidraw`, `/dev/uinput` Xbox 360, `/dev/uhid` DS4 + Motion Sensors, KDE tray) | Verified (`btusb`) | Tested (recommended for single-adapter Linux) |
+| ASUS USB-BT500 (`0B05:190E`) on Linux (`HCI_CHANNEL_USER`, Arch + KDE Plasma 6 Wayland) | Verified (one-click Polkit setup, zero-prompt reclaim across restarts, built-in `hci0` untouched) | Verified (`btusb`) | Tested (recommended for 2+ adapters on Linux) |
 | Other Realtek USB (`0BDA:*`, TP-Link UB500) and ROM dongles (CSR8510 / Barrot) on Windows | Supported | Supported (v1/v2 `.bin`/`.dat` or ROM) | Untested, expected to work |
 | Intel (`8087:*`), Broadcom (`0A5C:*`), MediaTek (`0E8D:*`) on Windows | Expected to work | Cold-boot firmware upload not implemented yet | Experimental |
-| Linux (`HCI_CHANNEL_USER`) | Compiles cleanly (`btusb` handles firmware) | Compiles cleanly | Untested, no `uinput` pad output yet |
 
-Standard Windows Bluetooth Mode works with any Windows 11 Bluetooth adapter and does not touch drivers.
+Standard Bluetooth Mode works with any Windows 11 Bluetooth adapter or Linux BlueZ adapter and does not change drivers.
 
 ## Virtual gamepads, gyro, and input tester
 
 Controller input features are optional and live under **Settings**:
 
 - Each connected Joy-Con card stays compact by default (icon, wake time, battery). Click **Test inputs** on any controller to expand live sticks, buttons, and raw gyro/accel values.
-- Turning on **Virtual controller (ViGEmBus)** uses [ViGEmBus](https://github.com/ViGEm/ViGEmBus) to expose your Joy-Cons as either an **Xbox 360 (XInput)** pad or a **DualShock 4 with 6-axis gyro** (`DS4_REPORT_EX`), including standard 2-motor rumble passthrough to your Joy-Cons. DualShock 4 mode passes calibrated gyroscope and accelerometer data natively to Steam Input, Dolphin, Cemu, and Ryujinx. You can merge Left + Right into one controller (both show Player 1 LED 1, like on a Switch) or split them into separate pads with sequential P1-P4 LEDs, and toggle A/B and X/Y label swapping.
-- Turning on **Cemuhook DSU motion server (UDP 26760)** streams calibrated 6-axis gyro and accelerometer data on `127.0.0.1:26760` for Dolphin, Cemu, Ryujinx, Yuzu, and PCSX2. It works with or without ViGEmBus, and exposes either a combined slot (when merged) or individual L/R slots (when split).
-- In Standard Windows Bluetooth mode, leave the virtual gamepad off if Steam Input or a game already handles your Joy-Cons directly, otherwise you will get double input. ViGEmBus must be installed separately; JoyPair never installs kernel drivers for you.
+- Turning on **Virtual controller** exposes your Joy-Cons as:
+  - **Linux:** **Native Joy-Con (`/dev/uhid`)** (default in Direct HCI mode; authentic `057E:2006/2007/2009` Switch HID devices with native `hid-nintendo`, Steam Joy-Con icons, gyro, and raw Nintendo HD Rumble waveforms), **Xbox 360 (`/dev/uinput`)** with force-feedback rumble, or **DualShock 4 + Gyro (`/dev/uhid`)** with `hid-playstation` Motion Sensors & Touchpad. One-click Polkit setup installs `/etc/udev/rules.d/70-joypair.rules` (`uhid`, `uinput`, and Nintendo `hidraw` `uaccess`) and `/etc/modules-load.d/joypair.conf`.
+  - **Windows:** [ViGEmBus](https://github.com/ViGEm/ViGEmBus) **Xbox 360 (XInput)** or **DualShock 4 with 6-axis gyro** (`DS4_REPORT_EX`), including standard 2-motor rumble passthrough. ViGEmBus must be installed separately; JoyPair never installs kernel drivers for you.
+- Turning on **Cemuhook DSU motion server (UDP 26760)** streams calibrated 6-axis gyro and accelerometer data on `127.0.0.1:26760` for Dolphin, Cemu, Ryujinx, Yuzu, and PCSX2. It works standalone on both Windows and Linux, and exposes either a combined slot (when merged) or individual L/R slots (when split).
+- In Standard Bluetooth mode, leave the virtual gamepad off if Steam Input or a game already handles your Joy-Cons directly, otherwise you will get double input.
 
 Not implemented yet: Switch-specific HD Rumble haptic textures, SPI stick calibration, and custom key remapping.
 
@@ -117,14 +127,17 @@ Run from PowerShell in the folder containing `joypair-cli.exe`:
 
 ## Files, privacy, and logs
 
-- Config: `%LOCALAPPDATA%\JoyPair\config.ini`
-- Direct HCI link keys: `%LOCALAPPDATA%\JoyPair\direct-hci\keys_<ADAPTER_MAC>.bin` (Windows DPAPI encrypted on Windows, `0600` file permissions on Linux). Link keys are never printed in logs.
-- Driver rollback info: `%LOCALAPPDATA%\JoyPair\direct-hci\driver-backups.ini`
-- Logs: `%LOCALAPPDATA%\JoyPair\logs\` (set `RUST_LOG=joypair=debug` for extra detail). Check logs before posting them publicly since they include controller names and Bluetooth addresses.
+- Config: `%LOCALAPPDATA%\JoyPair\config.ini` (Windows) or `~/.local/share/joypair/config.ini` (`$XDG_DATA_HOME/joypair/config.ini` on Linux)
+- Direct HCI link keys: `.../direct-hci/keys_<ADAPTER_MAC>.bin` (Windows DPAPI encrypted on Windows, `0600` file permissions on Linux). Link keys are never printed in logs.
+- Driver rollback info (Windows): `%LOCALAPPDATA%\JoyPair\direct-hci\driver-backups.ini`
+- Linux system rules (created only if you click one-click Polkit setup): `/etc/udev/rules.d/70-joypair.rules` and `/etc/modules-load.d/joypair.conf`
+- Logs: `%LOCALAPPDATA%\JoyPair\logs\` (Windows) or `~/.local/share/joypair/logs/` (Linux). Set `RUST_LOG=joypair=debug` for extra detail, and check logs before posting them publicly since they include controller names and Bluetooth addresses.
 
 ## Building from source
 
-You need Rust 1.99+ and the Windows SDK / Visual Studio C++ Build Tools on Windows. Make sure `fxc.exe` from the Windows SDK is on `PATH` for release builds (GPUI precompiles its HLSL shaders in release mode):
+### Windows 11
+
+You need Rust 1.99+ and the Windows SDK / Visual Studio C++ Build Tools. Make sure `fxc.exe` from the Windows SDK is on `PATH` for release builds (GPUI precompiles its HLSL shaders in release mode):
 
 ```powershell
 cargo test --locked
@@ -133,7 +146,18 @@ cargo build --locked --release --bins
 
 This produces `target\release\joypair.exe` and `target\release\joypair-cli.exe`. You do not need to run them as administrator; UAC is only requested if you click Bind or Restore WinUSB.
 
-On Linux, you can preview the UI layout without Bluetooth using:
+### Linux (Wayland / X11)
+
+You need Rust 1.99+, `pkg-config`, Wayland/X11 + `xkbcommon` + `fontconfig` + `freetype` + `vulkan` dev headers (e.g. `bluez-utils`, `polkit`, `libcap` at runtime for BlueZ / Polkit setup):
+
+```sh
+cargo test --locked
+cargo build --locked --release --bins
+```
+
+This produces `target/release/joypair` and `target/release/joypair-cli` (with native Wayland/X11 GPUI rendering, KDE Plasma `StatusNotifierItem` tray integration, BlueZ D-Bus + Fast Page Scan support, and Linux `HCI_CHANNEL_USER` + `/dev/uhid` + `/dev/uinput`).
+
+To preview the UI layout without Bluetooth hardware:
 
 ```sh
 JOYPAIR_PREVIEW=1 cargo run

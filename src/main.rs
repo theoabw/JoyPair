@@ -5,8 +5,14 @@ fn main() {
     if let Some(code) = joypair::direct_hci::driver_winusb::maybe_handle_internal_cli_args() {
         std::process::exit(code);
     }
+    #[cfg(target_os = "linux")]
+    if let Some(code) = joypair::direct_hci::transport_linux::maybe_handle_internal_cli_args() {
+        std::process::exit(code);
+    }
 
     let start_minimized = std::env::args().any(|arg| arg == "--minimized");
+    #[cfg(target_os = "linux")]
+    let is_relaunch = std::env::args().any(|arg| arg == "--relaunch");
 
     #[cfg(windows)]
     let _single_instance_guard = match acquire_single_instance_mutex() {
@@ -15,6 +21,15 @@ fn main() {
             if !start_minimized {
                 focus_existing_joypair_window();
             }
+            return;
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    let _single_instance_guard = match acquire_linux_single_instance_lock(is_relaunch) {
+        Some(guard) => guard,
+        None => {
+            eprintln!("JoyPair is already running.");
             return;
         }
     };
@@ -89,4 +104,43 @@ fn focus_existing_joypair_window() {
             let _ = SetForegroundWindow(hwnd);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxInstanceGuard(#[allow(dead_code)] std::fs::File);
+
+#[cfg(target_os = "linux")]
+fn acquire_linux_single_instance_lock(wait_for_previous: bool) -> Option<LinuxInstanceGuard> {
+    use std::{fs::OpenOptions, os::fd::AsRawFd, path::PathBuf, time::Duration};
+
+    let lock_path = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("joypair-{}.lock", unsafe { libc::getuid() }));
+
+    let Ok(file) = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+    else {
+        // Don't block startup if the runtime dir isn't writable.
+        return Some(LinuxInstanceGuard(
+            OpenOptions::new().read(true).open("/dev/null").ok()?,
+        ));
+    };
+
+    let attempts = if wait_for_previous { 60 } else { 1 };
+    for attempt in 0..attempts {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Some(LinuxInstanceGuard(file));
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    None
 }

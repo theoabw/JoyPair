@@ -74,7 +74,7 @@ fn cli_startup_writes_log_with_unset_empty_and_explicit_filter() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 #[test]
 fn cli_platform_error_is_logged_with_unset_empty_and_explicit_filter() {
     for filter in [None, Some(""), Some("joypair=debug")] {
@@ -89,6 +89,24 @@ fn cli_platform_error_is_logged_with_unset_empty_and_explicit_filter() {
         assert!(log.contains("Session logging initialized"), "{log}");
         assert!(log.contains("CLI command failed"), "{log}");
         assert!(log.contains("require Windows 11"), "{log}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_error_is_logged_with_unset_empty_and_explicit_filter_on_linux() {
+    for filter in [None, Some(""), Some("joypair=debug")] {
+        let sandbox = Sandbox::new();
+        let output = sandbox
+            .command(env!("CARGO_BIN_EXE_joypair-cli"), filter)
+            .args(["direct", "bind", "--adapter", "hci999"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let log = sandbox.log();
+        assert!(log.contains("Session logging initialized"), "{log}");
+        assert!(log.contains("CLI command failed"), "{log}");
+        assert!(log.contains("hci999"), "{log}");
     }
 }
 

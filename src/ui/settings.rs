@@ -5,17 +5,33 @@ use crate::{
     config::Config,
 };
 
+#[cfg(target_os = "linux")]
+pub(super) const UNPAIR_DESCRIPTION: &str =
+    "Removes the BlueZ pairing the moment a paired controller drops its link.";
+#[cfg(not(target_os = "linux"))]
 pub(super) const UNPAIR_DESCRIPTION: &str =
     "Removes the Windows pairing the moment a paired controller drops its link.";
 
+#[cfg(target_os = "linux")]
+pub(super) const UNPAIR_WARNING: &str = "With this on, a sleeping Joy-Con loses its BlueZ pairing immediately. Press SYNC and leave it in pairing mode to pair it again. If JoyPair isn't running when it disconnects, it stays unpaired until you pair it manually.";
+#[cfg(not(target_os = "linux"))]
 pub(super) const UNPAIR_WARNING: &str = "With this on, a sleeping Joy-Con loses its Windows pairing immediately. Press SYNC and leave it in pairing mode to pair it again. If JoyPair isn't running when it disconnects, it stays unpaired until you pair it manually.";
 
+#[cfg(target_os = "linux")]
+pub(super) const UNPAIR_STARTUP_WARNING: &str = "This also applies to controllers that are already sleeping. Disabling it stops future removals, but cannot cancel an operation BlueZ already started.";
+#[cfg(not(target_os = "linux"))]
 pub(super) const UNPAIR_STARTUP_WARNING: &str = "This also applies to controllers that are already sleeping. Disabling it stops future removals, but cannot cancel an operation Windows already started.";
 
 pub(super) const AUTO_PAIR_DESCRIPTION: &str = "Pairs any unpaired Joy-Con that appears in SYNC mode, not only the controller whose pairing was removed.";
 
+#[cfg(target_os = "linux")]
+pub(super) const AUTO_PAIR_NOTE: &str = "Automatic pairing only acts on controllers BlueZ names Joy-Con (L) or Joy-Con (R). It never turns Bluetooth on.";
+#[cfg(not(target_os = "linux"))]
 pub(super) const AUTO_PAIR_NOTE: &str = "Automatic pairing only acts on controllers Windows names Joy-Con (L) or Joy-Con (R). It never turns Bluetooth on.";
 
+#[cfg(target_os = "linux")]
+pub(super) const SETTINGS_PATH: &str = "Saved in ~/.local/share/joypair/config.ini";
+#[cfg(not(target_os = "linux"))]
 pub(super) const SETTINGS_PATH: &str = "Saved in %LOCALAPPDATA%\\JoyPair\\config.ini";
 
 pub(super) struct Settings {
@@ -82,7 +98,11 @@ pub(super) fn phase_detail(phase: &AutoRepairPhase, unpair: bool, auto_pair: boo
             (false, false) => "No automatic action is running.".into(),
         },
         AutoRepairPhase::Unpairing { name } => {
-            format!("Removing the Windows pairing for {name}.")
+            if cfg!(target_os = "linux") {
+                format!("Removing the BlueZ pairing for {name}.")
+            } else {
+                format!("Removing the Windows pairing for {name}.")
+            }
         }
         AutoRepairPhase::WaitingForSync { side } => {
             let letter = match side {
@@ -93,6 +113,10 @@ pub(super) fn phase_detail(phase: &AutoRepairPhase, unpair: bool, auto_pair: boo
                 format!(
                     "Put Joy-Con {letter} in SYNC mode. Press and hold SYNC until the lights cycle, then JoyPair pairs it."
                 )
+            } else if cfg!(target_os = "linux") {
+                format!(
+                    "Click + Pair Joy-Con, then hold SYNC on Joy-Con {letter} until the lights cycle."
+                )
             } else {
                 format!(
                     "Put Joy-Con {letter} in SYNC mode. Press and hold SYNC until the lights cycle, then select Pair."
@@ -100,7 +124,11 @@ pub(super) fn phase_detail(phase: &AutoRepairPhase, unpair: bool, auto_pair: boo
             }
         }
         AutoRepairPhase::Pairing { name } => {
-            format!("Pairing {name}. Follow any Windows consent prompt.")
+            if cfg!(target_os = "linux") {
+                format!("Pairing {name} via BlueZ...")
+            } else {
+                format!("Pairing {name}. Follow any Windows consent prompt.")
+            }
         }
     }
 }
@@ -119,6 +147,7 @@ pub(super) fn waiting_for_side(snapshot: &Snapshot, side: Side) -> bool {
         && matches!(snapshot.auto_repair_phase, AutoRepairPhase::WaitingForSync { side: waiting } if waiting == side)
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 pub(super) fn manual_pair_visible(snapshot: &Snapshot, device: &Device) -> bool {
     !waiting_for_side(snapshot, device.side)
 }
@@ -219,7 +248,11 @@ mod tests {
                 true,
                 false
             )
-            .contains("select Pair")
+            .contains(if cfg!(target_os = "linux") {
+                "+ Pair Joy-Con"
+            } else {
+                "select Pair"
+            })
         );
         assert!(phase_detail(&AutoRepairPhase::Armed, true, false).contains("disconnect"));
         assert!(phase_detail(&AutoRepairPhase::Armed, false, true).contains("pairing mode"));

@@ -194,6 +194,7 @@ pub struct HciHost {
     merge_joycons: bool,
     inquiry_active: bool,
     connecting_addrs: HashSet<BdAddr>,
+    rejected_pairing_keys: HashSet<BdAddr>,
     pending_wake_start: HashMap<BdAddr, Instant>,
     connections: HashMap<u16, Connection>,
     /// ACL packets received on Bulk IN before `EVT_CONNECTION_COMPLETE` arrived
@@ -216,6 +217,7 @@ impl HciHost {
             merge_joycons: true,
             inquiry_active: false,
             connecting_addrs: HashSet::new(),
+            rejected_pairing_keys: HashSet::new(),
             pending_wake_start: HashMap::new(),
             connections: HashMap::new(),
             early_acl: HashMap::new(),
@@ -355,6 +357,9 @@ impl HciHost {
         enabled: bool,
     ) -> Result<(), String> {
         self.pairing_enabled = enabled;
+        if !enabled {
+            self.rejected_pairing_keys.clear();
+        }
         if !self.is_ready() {
             return Ok(());
         }
@@ -434,7 +439,10 @@ impl HciHost {
             || !self.pairing_enabled
             || self.inquiry_active
             || !self.connecting_addrs.is_empty()
-            || self.connections.values().any(|c| c.has_pending_setup())
+            || self
+                .connections
+                .values()
+                .any(|c| !c.hid_ready || c.has_pending_setup())
         {
             return Ok(());
         }
@@ -824,7 +832,16 @@ impl HciHost {
         le.copy_from_slice(&params[0..6]);
         let addr = BdAddr::from_le_bytes(le);
 
-        if let Some(stored) = self.store.get(addr) {
+        let outgoing = self.connecting_addrs.contains(&addr)
+            || self
+                .connections
+                .values()
+                .any(|c| c.addr == addr && c.outgoing);
+        let retrying_pair =
+            self.pairing_enabled && outgoing && self.rejected_pairing_keys.contains(&addr);
+        if !retrying_pair
+            && let Some(stored) = self.store.get(addr)
+        {
             let mut reply = [0u8; 22];
             reply[0..6].copy_from_slice(&addr.to_le_bytes());
             reply[6..22].copy_from_slice(&stored.link_key.0);
@@ -852,6 +869,7 @@ impl HciHost {
             .find(|c| c.addr == addr && c.kind_confirmed)
             .map(|c| c.kind);
         self.store.upsert(addr, LinkKey(key), key_type, kind)?;
+        self.rejected_pairing_keys.remove(&addr);
         self.events
             .push_back(DirectHciEvent::PairingStored { addr, kind });
         Ok(())
@@ -906,6 +924,23 @@ impl HciHost {
             self.events.push_back(DirectHciEvent::Log(format!(
                 "HCI Authentication failed on handle 0x{handle:04X}: status=0x{status:02X}"
             )));
+            const PIN_OR_KEY_MISSING: u8 = 0x06;
+            if status == PIN_OR_KEY_MISSING
+                && self.pairing_enabled
+                && let Some(conn) = self.connections.get(&handle)
+                && conn.outgoing
+                && self.store.contains(conn.addr)
+                && self.rejected_pairing_keys.insert(conn.addr)
+            {
+                self.events.push_back(DirectHciEvent::Log(format!(
+                    "Saved key rejected by {}; retrying pairing with a fresh key.",
+                    conn.addr
+                )));
+                let mut disconnect = [0u8; 3];
+                disconnect[..2].copy_from_slice(&handle.to_le_bytes());
+                disconnect[2] = 0x13; // Remote User Terminated Connection
+                transport.send_cmd(OPCODE_DISCONNECT, &disconnect)?;
+            }
             return Ok(());
         }
         if self.connections.get(&handle).is_some_and(|c| c.outgoing) {
@@ -1116,10 +1151,11 @@ impl HciHost {
         transport: &mut dyn HciTransport,
         handle: u16,
     ) -> Result<(), String> {
-        if let Some(conn) = self.connections.get_mut(&handle) {
-            if conn.control.is_open() && conn.ctrl_opened_at.is_none() {
-                conn.ctrl_opened_at = Some(Instant::now());
-            }
+        if let Some(conn) = self.connections.get_mut(&handle)
+            && conn.control.is_open()
+            && conn.ctrl_opened_at.is_none()
+        {
+            conn.ctrl_opened_at = Some(Instant::now());
         }
 
         // For outgoing pairing connections, once HID-Control is open, open HID-Interrupt.
@@ -1184,6 +1220,37 @@ impl HciHost {
         let pkt_num = conn.packet_num;
         conn.packet_num = (conn.packet_num + 1) & 0x0F;
         let payload = l2cap::build_joycon_rumble(pkt_num, rumble);
+        let frame = l2cap::wrap_l2cap(conn.interrupt.remote_cid, &payload);
+        transport.send_acl(conn.handle, 0x00, &frame)
+    }
+
+    /// Forward a raw HID Interrupt OUTPUT report (without the `0xA2` Bluetooth
+    /// HID transaction header) straight to the Joy-Con over L2CAP `PSM 0x0013`.
+    /// Used on Linux `/dev/uhid` so `hid-nintendo`, Steam Input, and SDL can
+    /// send raw SPI reads, LEDs, and native Nintendo HD Rumble waveforms.
+    pub fn send_raw_hid_output(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        addr: BdAddr,
+        report: &[u8],
+    ) -> Result<(), String> {
+        if report.is_empty() {
+            return Ok(());
+        }
+        let Some(conn) = self
+            .connections
+            .values_mut()
+            .find(|c| c.addr == addr && c.hid_ready && c.interrupt.remote_cid != 0)
+        else {
+            return Ok(());
+        };
+        let mut payload = Vec::with_capacity(1 + report.len());
+        payload.push(0xA2); // Bluetooth HID DATA | OUTPUT
+        payload.extend_from_slice(report);
+        // Keep JoyPair's packet counter loosely synced with external senders.
+        if matches!(report[0], 0x01 | 0x10) && report.len() >= 2 {
+            conn.packet_num = (report[1].wrapping_add(1)) & 0x0F;
+        }
         let frame = l2cap::wrap_l2cap(conn.interrupt.remote_cid, &payload);
         transport.send_acl(conn.handle, 0x00, &frame)
     }
@@ -1290,16 +1357,23 @@ impl HciHost {
         if cid != conn.interrupt.local_cid {
             return Ok(());
         }
-        let Some(parsed) = l2cap::parse_joycon_hid_packet(conn.kind, data) else {
-            return Ok(());
+        let raw_report = if data.first() == Some(&0xA1) {
+            &data[1..]
+        } else {
+            data
         };
+        let conn_addr = conn.addr;
+        let conn_kind = conn.kind;
+        let forward_raw = conn.kind_confirmed && !conn.has_pending_setup() && !raw_report.is_empty();
+
+        let parsed = l2cap::parse_joycon_hid_packet(conn_kind, data);
         match parsed {
-            JoyConHidPacket::SubcmdReply { ack, subcmd, data } => {
-                if conn
+            Some(JoyConHidPacket::SubcmdReply { ack, subcmd, data }) => {
+                let was_ours = conn
                     .inflight_subcmd
                     .as_ref()
-                    .is_some_and(|(inflight_id, ..)| *inflight_id == subcmd)
-                {
+                    .is_some_and(|(inflight_id, ..)| *inflight_id == subcmd);
+                if was_ours {
                     conn.inflight_subcmd = None;
                     conn.last_ack_at = Some(Instant::now());
                 }
@@ -1307,35 +1381,37 @@ impl HciHost {
                     && let Some(detected) = l2cap::kind_from_device_info_reply(&data)
                 {
                     let addr = conn.addr;
+                    let first_confirm = !conn.kind_confirmed || conn.kind != detected;
                     conn.kind = detected;
                     conn.kind_confirmed = true;
                     let _ = self.store.set_kind(addr, detected);
-                    let new_led = self.compute_player_led(handle, detected);
-                    if let Some(conn) = self.connections.get_mut(&handle) {
-                        conn.player_led = new_led;
-                        // Update any queued player-LED subcommand (0x30) with the confirmed LED mask.
-                        for (queued_id, queued_args) in &mut conn.setup_queue {
-                            if *queued_id == 0x30 {
-                                *queued_args = vec![new_led];
+                    if first_confirm {
+                        let new_led = self.compute_player_led(handle, detected);
+                        if let Some(conn) = self.connections.get_mut(&handle) {
+                            conn.player_led = new_led;
+                            for (queued_id, queued_args) in &mut conn.setup_queue {
+                                if *queued_id == 0x30 {
+                                    *queued_args = vec![new_led];
+                                }
                             }
                         }
+                        self.events.push_back(DirectHciEvent::ControllerIdentified {
+                            addr,
+                            kind: detected,
+                        });
+                        self.events.push_back(DirectHciEvent::Log(format!(
+                            "Identified {} at {addr} (ack=0x{ack:02X})",
+                            detected.label()
+                        )));
                     }
-                    self.events.push_back(DirectHciEvent::ControllerIdentified {
-                        addr,
-                        kind: detected,
-                    });
-                    self.events.push_back(DirectHciEvent::Log(format!(
-                        "Identified {} at {addr} (ack=0x{ack:02X})",
-                        detected.label()
-                    )));
-                } else if subcmd == 0x30 {
+                } else if was_ours && subcmd == 0x30 {
                     self.events.push_back(DirectHciEvent::Log(format!(
                         "Player LED set (0x{:02X}, ack=0x{ack:02X}) for {} ({})",
                         conn.player_led,
                         conn.kind.label(),
                         conn.addr
                     )));
-                } else if subcmd == 0x08 {
+                } else if was_ours && subcmd == 0x08 {
                     self.events.push_back(DirectHciEvent::Log(format!(
                         "Setup complete (Fast Connect enabled, ack=0x{ack:02X}) for {} ({})",
                         conn.kind.label(),
@@ -1343,13 +1419,27 @@ impl HciHost {
                     )));
                 }
             }
-            JoyConHidPacket::StandardInput(report) => {
+            Some(JoyConHidPacket::StandardInput(report)) => {
                 self.events.push_back(DirectHciEvent::InputReport {
-                    addr: conn.addr,
-                    kind: conn.kind,
+                    addr: conn_addr,
+                    kind: conn_kind,
                     report,
                 });
             }
+            None => {}
+        }
+
+        if forward_raw {
+            let final_kind = self
+                .connections
+                .get(&handle)
+                .map(|c| c.kind)
+                .unwrap_or(conn_kind);
+            self.events.push_back(DirectHciEvent::RawHidReport {
+                addr: conn_addr,
+                kind: final_kind,
+                report: raw_report.to_vec(),
+            });
         }
         Ok(())
     }
@@ -1435,6 +1525,65 @@ mod tests {
         assert!(t
             .sent_cmds
             .contains(&(OPCODE_WRITE_SCAN_ENABLE, vec![0x02])));
+    }
+
+    #[test]
+    fn explicit_pairing_retries_a_missing_key_without_forgetting_the_bond() {
+        let addr = BdAddr::parse("02:AA:BB:CC:DD:01").unwrap();
+        let other = BdAddr::parse("02:AA:BB:CC:DD:02").unwrap();
+        let mut store = KeyStore::in_memory();
+        for controller in [addr, other] {
+            store
+                .upsert(controller, LinkKey([0x42; 16]), 0x04, None)
+                .unwrap();
+        }
+        let mut host = HciHost::with_store(store, true);
+        let mut transport = MockTransport::default();
+
+        host.connecting_addrs.insert(addr);
+        let mut complete = vec![0, 1, 0];
+        complete.extend_from_slice(&addr.to_le_bytes());
+        complete.extend_from_slice(&[0x01, 0x00]);
+        host.handle_connection_complete(&mut transport, &complete)
+            .unwrap();
+        host.handle_link_key_request(&mut transport, &addr.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            transport.sent_cmds.last().unwrap().0,
+            OPCODE_LINK_KEY_REQUEST_REPLY
+        );
+
+        host.handle_auth_complete(&mut transport, &[0x06, 1, 0])
+            .unwrap();
+        assert_eq!(
+            transport.sent_cmds.last(),
+            Some(&(OPCODE_DISCONNECT, vec![1, 0, 0x13]))
+        );
+        host.handle_disconnection_complete(&mut transport, &[0, 1, 0, 0x16])
+            .unwrap();
+
+        host.connecting_addrs.insert(addr);
+        host.handle_link_key_request(&mut transport, &addr.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            transport.sent_cmds.last().unwrap().0,
+            OPCODE_LINK_KEY_REQUEST_NEG_REPLY
+        );
+        host.handle_link_key_request(&mut transport, &other.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            transport.sent_cmds.last().unwrap().0,
+            OPCODE_LINK_KEY_REQUEST_REPLY
+        );
+        assert!(host.store.contains(addr));
+
+        host.set_pairing_mode(&mut transport, false).unwrap();
+        host.handle_link_key_request(&mut transport, &addr.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            transport.sent_cmds.last().unwrap().0,
+            OPCODE_LINK_KEY_REQUEST_REPLY
+        );
     }
 
     #[test]

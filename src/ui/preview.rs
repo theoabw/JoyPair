@@ -17,6 +17,7 @@ pub(super) fn config() -> Config {
         merge_joycons: true,
         swap_ab_xy: false,
         direct_hci_sleep_on_stop: true,
+        direct_hci_adapter: None,
         start_with_windows: false,
         minimize_to_tray: true,
     }
@@ -31,6 +32,8 @@ pub(super) fn snapshot() -> Snapshot {
         auto_pair_any: true,
         auto_repair_phase: AutoRepairPhase::Armed,
         busy: None,
+        pairing_seconds_left: None,
+        bluez_fast_connectable: None,
         devices: vec![
             Device {
                 id: "preview-left".into(),
