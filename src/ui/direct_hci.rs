@@ -235,6 +235,77 @@ impl PairingApp {
             );
         }
 
+        let os_bt_connected: Vec<String> = self
+            .state
+            .snapshot
+            .as_ref()
+            .map(|bt| {
+                bt.devices
+                    .iter()
+                    .filter(|d| d.bluetooth_connected == Some(true))
+                    .map(|d| d.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !os_bt_connected.is_empty() {
+            let os_stack = if cfg!(target_os = "linux") {
+                "Standard Bluetooth (BlueZ)"
+            } else {
+                "Windows Bluetooth"
+            };
+            let names = os_bt_connected.join(", ");
+            let can_pair_direct =
+                snap.running && snap.ready && snap.pairing_seconds_left.is_none();
+            let mut card_actions = div().flex().items_center().flex_wrap().gap_2();
+            if can_pair_direct {
+                card_actions = card_actions.child(theme::button(
+                    "direct-move-from-os-bt",
+                    "+ Pair to Instant Wake",
+                    true,
+                    theme::Tone::Primary,
+                    cx.listener(|this, _, _, cx| {
+                        this.direct_hci.begin_pairing_window(60);
+                        cx.notify();
+                    }),
+                ));
+            }
+            card_actions = card_actions.child(theme::button(
+                "direct-switch-to-os-bt",
+                if cfg!(target_os = "linux") {
+                    "Switch to BlueZ"
+                } else {
+                    "Switch to Windows BT"
+                },
+                true,
+                theme::Tone::Secondary,
+                cx.listener(|this, _, _, cx| {
+                    this.set_app_mode(AppMode::WindowsBluetooth, cx);
+                }),
+            ));
+            body.push(
+                theme::card()
+                    .border_color(rgb(theme::palette().yellow))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(theme::dot(theme::palette().yellow))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(format!("Connected to {os_stack} instead")),
+                            ),
+                    )
+                    .child(theme::muted(format!(
+                        "{names} connected to {os_stack} instead of Instant Wake (each Joy-Con wakes the last Bluetooth adapter it was paired with). Click + Pair to Instant Wake and hold SYNC on each rail to move them here, or switch back to {os_stack}."
+                    )))
+                    .child(card_actions)
+                    .into_any_element(),
+            );
+        }
+
         let any_ready = snap.adapters.iter().any(|a| a.direct_ready);
         if !snap.probed && !snap.running {
             body.push(
