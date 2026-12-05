@@ -31,60 +31,42 @@
 > [!NOTE]
 > **Built largely with AI assistance.** Most of the code, reverse engineering, and documentation in this repository was written with AI coding agents, directed, tested on real hardware, and reviewed by a human. Everything is open source under MIT, so feel free to inspect, audit, or build it from source yourself.
 
-Windows has a long-standing Bluetooth quirk where Joy-Cons pair fine once, go to sleep, and then refuse to wake back up on a normal button press on certain adapters (especially Realtek). JoyPair gives you two modes to choose from depending on your hardware and priorities:
-
-## Choosing a mode
+## Getting started
 
 ### Linux
 
-Download the package for your x86-64 distribution from [GitHub Releases](https://github.com/theoabw/JoyPair/releases/latest). Open a terminal in the download folder and run the matching command. Replace `<version>` with the version in the downloaded filename.
+Download the x86-64 package for your distribution from [GitHub Releases](https://github.com/theoabw/JoyPair/releases/latest). In the download folder, run the matching command with the version from the filename.
 
 | Distribution | Install or upgrade |
 | --- | --- |
 | Ubuntu 24.04 LTS or newer | `sudo apt install ./joypair_<version>_amd64.deb` |
 | Arch Linux | `sudo pacman -U ./joypair-<version>-1-x86_64.pkg.tar.zst` |
 
-Open **JoyPair** from your app launcher or run `joypair` in a terminal. The package also installs `joypair-cli`. If Bluetooth is inactive on Arch, start it with `sudo systemctl enable --now bluetooth`.
+1. Open **JoyPair** from your app launcher or run `joypair` in a terminal. The package also installs `joypair-cli`. If Bluetooth is inactive on Arch, run `sudo systemctl enable --now bluetooth`.
+2. For normal-button wake and virtual controller permissions, choose **Enable Fast Wake (Polkit)...** on the **Controllers** screen. Approve the setup again if JoyPair prompts you after an upgrade.
+3. Click **+ Pair Joy-Con** and hold **SYNC** on each controller until the LEDs cycle.
 
-JoyPair starts in Standard Bluetooth mode on a fresh install. Choose **Enable Fast Wake (Polkit)…** on the Controllers screen to set up Fast Wake and virtual controller permissions. If an upgrade prompts you to set up those permissions again, approve the setup in JoyPair.
-
-- **Standard Bluetooth (BlueZ) (default on Linux):** Uses Linux's built-in BlueZ + `hid-nintendo` stack with zero adapter disruption so Bluetooth headphones, mice, and keyboards keep working. Includes a 60-second **+ Pair Joy-Con** auto-pair window (with proper SSP bonding, `Trusted`, and `Connectable`), one-click **Fast Page Scan (`fast-connectable`)** via Polkit so sleeping Joy-Cons wake on a normal button press, one-click **Disconnect**, Nintendo `/dev/hidraw` `uaccess` udev rules for live input preview & Steam Input, Cemuhook DSU, and optional `/dev/uinput` Xbox 360 or `/dev/uhid` DualShock 4 + Motion Sensors output.
-- **Instant Wake Mode (Direct HCI) (recommended when 2+ Bluetooth adapters are detected):** Claims one Bluetooth adapter over Linux `HCI_CHANNEL_USER` (one-click Polkit setup grants `CAP_NET_ADMIN` + `/dev/uhid` & `/dev/uinput` access, then reclaims automatically across restarts/reboots with zero prompts) for ~270 ms normal-button wakes, Sleep-on-Quit, and **Native Joy-Con (`/dev/uhid`)** passthrough (`057E:2006/2007/2009` with real Steam Joy-Con detection, native gyro, and raw Nintendo HD Rumble). Works on a single adapter if you don't use Bluetooth for other devices; otherwise a second adapter keeps BlueZ free for headphones, mice, and keyboards.
+To use Instant Wake instead, select **Instant Wake Mode** in **Settings**, click **Set up for Direct HCI...** on the adapter you want to use, and approve the Polkit prompt if shown. Pair your controllers once the adapter is ready.
 
 ### Windows 11
 
-#### Option 1: Instant Wake Mode (Direct HCI)
+1. Download `JoyPair-*-windows-x64.zip` from [GitHub Releases](https://github.com/theoabw/JoyPair/releases/latest) and extract it to a folder your account can write to.
+2. Run `joypair.exe` and choose a mode in **Settings**. See [Choosing a mode](#choosing-a-mode) for the differences.
+   - For **Standard Windows Bluetooth**, hold **SYNC** on a Joy-Con, wait for it to appear, and click **Pair**.
+   - For **Instant Wake**, plug in a dedicated USB Bluetooth adapter if you share Bluetooth with other devices. Click **Set up this dongle...**, approve the UAC prompt, then click **+ Pair Joy-Con** and hold **SYNC** until the LEDs cycle. Once paired, press any normal button to wake a sleeping Joy-Con.
 
-Talks directly to a USB Bluetooth adapter over Microsoft's inbox `WinUSB.sys` driver instead of going through Windows `bthport.sys`. No Zadig, no test-signing, no custom kernel drivers, and no bundled proprietary firmware.
+If you bind your only adapter under **Advanced**, other Bluetooth devices will be offline until you click **Restore Windows BT**. Windows may ask for a reboot when switching drivers.
 
-- **Best for:** Reliable ~200 to 460 ms normal-button wakes on adapters where Windows drops sleeping Joy-Cons. Works best with a cheap dedicated USB Bluetooth dongle so your PC's built-in Bluetooth stays free for headphones and mice.
-- **Tradeoffs:** Because `WinUSB.sys` bypasses Windows' Bluetooth HID stack, Windows does not create native Nintendo Switch HID devices. Instead, JoyPair exposes your Joy-Cons as a virtual **Xbox 360** (default) or **DualShock 4 with 6-axis gyro** controller through ViGEmBus, plus an optional **Cemuhook DSU** motion server (UDP 26760) for emulators. You get working gyro and standard 2-motor rumble, but not Nintendo's fine frequency-swept HD Rumble waveforms, and games/Steam will show Xbox or PlayStation prompts instead of Joy-Con icons. See [docs/direct-hci-architecture.md](docs/direct-hci-architecture.md) for the full technical reasoning.
+The Windows ZIP checks for updates at startup and once a day while JoyPair runs. When **Update ready** appears, use **Settings → Software updates → Restart to update**. You can turn off automatic checks or check manually in the same section. If your version predates the updater, download and extract the latest ZIP once.
 
-#### Option 2: Standard Windows Bluetooth Mode
+## Choosing a mode
 
-Leaves your drivers completely untouched and uses the normal Windows Bluetooth stack, with separate status for pairing, link state, and HID.
+| Mode | Linux | Windows 11 |
+| --- | --- | --- |
+| **Standard Bluetooth** | The default. BlueZ keeps the adapter available to other devices. Enable **Fast Wake** for normal-button reconnections. | Keeps the Windows Bluetooth driver and native controller support for Steam Input. Normal-button wake depends on the adapter and driver. |
+| **Instant Wake (Direct HCI)** | Reserves one adapter for fast wake and supports native Joy-Con output with gyro and HD Rumble. | Uses the built-in WinUSB driver on one adapter for fast wake. Controller output uses virtual Xbox 360 or DualShock 4 devices through ViGEmBus. |
 
-- **Best for:** Keeping true native Nintendo Switch HID devices for Steam Input (Joy-Con icons, Steam's own L/R merging and gyro) and Switch emulators that use raw HD Rumble waveforms.
-- **Tradeoffs:** Whether a sleeping Joy-Con wakes back up on a normal button press depends entirely on your Bluetooth adapter and Windows driver. If your hardware refuses to reconnect, you have to re-pair with the SYNC button each time (JoyPair's opt-in immediate unpairing and auto-pairing streamline that loop, but cannot force Windows to accept a normal-button wake).
-
-## Quick start (Instant Wake Mode)
-
-1. Download the latest `JoyPair-*-windows-x64.zip` from [Releases](https://github.com/theoabw/JoyPair/releases/latest) and extract it anywhere (no installer needed).
-2. Plug in a dedicated USB Bluetooth dongle if you have one (something like an ASUS USB-BT500, TP-Link UB500, or a CSR8510 dongle). That way your built-in Bluetooth keeps working normally for everything else.
-3. Run `joypair.exe` and pick **Instant Wake Mode** in **Settings** (or use the setup card on the **Controllers** screen).
-4. Click **Set up this dongle...** and approve the UAC prompt. JoyPair binds that dongle to Microsoft's built-in `WinUSB.sys` while leaving the OEM driver in Windows `DriverStore`. You can switch it back anytime with **Restore Windows BT**.
-5. Click **+ Pair Joy-Con**, hold the small **SYNC** button on each rail until the LEDs cycle, and wait a couple of seconds for them to pair. Link keys are stored encrypted with Windows DPAPI under `%LOCALAPPDATA%\JoyPair\direct-hci\`.
-6. After that, press any normal button on a sleeping Joy-Con to wake it up. Closing the window hides JoyPair to the system tray (you can also turn on **Start JoyPair when I sign in** in **Settings**).
-
-If you only have a single built-in Bluetooth adapter, you can still bind it under **Advanced**. Just keep in mind that Windows Bluetooth will be offline for other peripherals until you click **Restore Windows BT**, and Windows may occasionally ask for a reboot if `BTHUSB` refuses to unload in place.
-
-### Updating JoyPair on Windows
-
-The official Windows ZIP checks GitHub Releases at startup and once a day while JoyPair is running. To opt out, turn off **Automatically check for updates** under **Settings → Software updates**. You can still use **Check for updates** there.
-
-When **Settings · Update ready** appears, open **Settings** and click **Restart to update** when you're done using your controllers. JoyPair verifies the ZIP, updates the executables in the extracted folder, and reopens with your existing settings and pairings.
-
-Extract the ZIP to a folder your Windows account can write to and launch `joypair.exe` from there. If you're upgrading from a version that predates **Software updates**, download and extract the current ZIP once to get the updater.
+Use a dedicated adapter for Instant Wake if you also use Bluetooth headphones, mice, or keyboards. If Standard Windows Bluetooth fails to reconnect sleeping Joy-Cons, **Unpair when a controller disconnects** and **Automatically pair any discovered Joy-Con** can streamline re-pairing with **SYNC**. See the [Direct HCI architecture](docs/direct-hci-architecture.md) for driver and adapter details.
 
 ## Hardware compatibility
 
@@ -116,16 +98,7 @@ Not implemented yet: Switch-specific HD Rumble haptic textures, SPI stick calibr
 
 The HID report layout and mapping logic were informed by [BetterJoy](https://github.com/Davidobot/BetterJoy) by David Khachaturov (MIT). JoyPair is not affiliated with BetterJoy. See [NOTICE](NOTICE) for details.
 
-## Standard Windows Bluetooth Mode
-
-If you want to stay on stock Windows Bluetooth:
-
-1. Switch to **Standard Windows Bluetooth** in **Settings**.
-2. Hold **SYNC** on a Joy-Con, wait for `Joy-Con (L)` or `Joy-Con (R)` to show up, and click **Pair**.
-3. Pairing status, Bluetooth link state, and HID availability are tracked separately so the UI never pretends a saved pairing is live when it isn't.
-4. For adapters that drop sleeping Joy-Cons permanently under Windows, you can turn on **Unpair when a controller disconnects** and/or **Automatically pair any discovered Joy-Con** in **Settings** (both off by default).
-
-## CLI (`joypair-cli`)
+## Windows CLI (`joypair-cli`)
 
 Run from PowerShell in the folder containing `joypair-cli.exe`:
 
