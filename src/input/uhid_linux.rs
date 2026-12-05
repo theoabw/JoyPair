@@ -13,6 +13,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
+    time::{Duration, Instant},
 };
 
 use super::{
@@ -307,6 +308,9 @@ pub struct UhidSwitchNative {
     file: File,
     kind: ControllerKind,
     read_buf: Vec<u8>,
+    player_led_mask: u8,
+    initial_led_overridden: bool,
+    created_at: Instant,
 }
 
 impl UhidSwitchNative {
@@ -331,6 +335,9 @@ impl UhidSwitchNative {
             file,
             kind,
             read_buf: vec![0u8; UHID_EVENT_SIZE],
+            player_led_mask: 0x01,
+            initial_led_overridden: false,
+            created_at: Instant::now(),
         })
     }
 
@@ -338,8 +345,14 @@ impl UhidSwitchNative {
         self.kind
     }
 
+    /// Update the Switch-style player LED bitmask (`0x01`=P1, `0x03`=P2, `0x07`=P3, `0x0F`=P4)
+    /// used to override Linux `hid-nintendo`'s monotonic probe-time player LED assignment.
+    pub fn set_player_led_mask(&mut self, mask: u8) {
+        self.player_led_mask = mask;
+    }
+
     /// Forward a raw inbound Joy-Con HID Interrupt report (`0x21`, `0x30`,
-    /// `0x3F`, etc. — with `0xA1` already stripped) to the Linux kernel.
+    /// `0x3F`, etc. with `0xA1` already stripped) to the Linux kernel.
     pub fn send_raw_input(&mut self, report: &[u8]) -> Result<(), String> {
         send_uhid_input(&mut self.file, report)
     }
@@ -367,7 +380,19 @@ impl UhidSwitchNative {
                             ]) as usize;
                             let size = size.min(UHID_DATA_MAX);
                             if size > 0 {
-                                outputs.push(self.read_buf[4..4 + size].to_vec());
+                                let mut payload = self.read_buf[4..4 + size].to_vec();
+                                // Linux hid-nintendo assigns player numbers from a global monotonic
+                                // counter that never resets on disconnect (causing P3/P4 LEDs).
+                                // Override its initial probe-time Set Player Lights (0x30) with
+                                // JoyPair's active Switch-style LED pattern, while still letting
+                                // Steam or userspace change LEDs later.
+                                if !self.initial_led_overridden
+                                    && self.created_at.elapsed() < Duration::from_secs(10)
+                                    && rewrite_player_led_subcmd(&mut payload, self.player_led_mask)
+                                {
+                                    self.initial_led_overridden = true;
+                                }
+                                outputs.push(payload);
                             }
                         }
                         UHID_GET_REPORT if n >= 10 => {
@@ -591,9 +616,42 @@ fn synthetic_mac(seed: &str) -> [u8; 6] {
     ]
 }
 
+/// Rewrite a Switch `OUTPUT 0x01` `Set Player Lights (0x30)` subcommand payload
+/// to use JoyPair's active Switch-style player LED mask instead of Linux
+/// `hid-nintendo`'s monotonic counter. Returns true if the packet was `0x01 / 0x30`.
+fn rewrite_player_led_subcmd(payload: &mut [u8], led_mask: u8) -> bool {
+    if payload.len() >= 12 && payload[0] == 0x01 && payload[10] == 0x30 {
+        payload[11] = led_mask;
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrites_only_player_led_subcommand() {
+        let mut led_pkt = vec![0u8; 49];
+        led_pkt[0] = 0x01;
+        led_pkt[10] = 0x30;
+        led_pkt[11] = 0x07; // P3 from hid-nintendo monotonic counter
+        assert!(rewrite_player_led_subcmd(&mut led_pkt, 0x01));
+        assert_eq!(led_pkt[11], 0x01);
+
+        let mut rumble_pkt = vec![0u8; 10];
+        rumble_pkt[0] = 0x10;
+        assert!(!rewrite_player_led_subcmd(&mut rumble_pkt, 0x01));
+
+        let mut other_subcmd = vec![0u8; 49];
+        other_subcmd[0] = 0x01;
+        other_subcmd[10] = 0x40; // Enable IMU
+        other_subcmd[11] = 0x01;
+        assert!(!rewrite_player_led_subcmd(&mut other_subcmd, 0x03));
+        assert_eq!(other_subcmd[11], 0x01);
+    }
 
     #[test]
     fn ds4_identity_calibration_has_exact_unity_scales() {

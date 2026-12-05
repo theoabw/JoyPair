@@ -235,7 +235,7 @@ impl PairingApp {
             );
         }
 
-        let os_bt_connected: Vec<String> = self
+        let os_bt_connected: Vec<(String, String)> = self
             .state
             .snapshot
             .as_ref()
@@ -243,7 +243,7 @@ impl PairingApp {
                 bt.devices
                     .iter()
                     .filter(|d| d.bluetooth_connected == Some(true))
-                    .map(|d| d.name.clone())
+                    .map(|d| (d.id.clone(), d.name.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -253,7 +253,12 @@ impl PairingApp {
             } else {
                 "Windows Bluetooth"
             };
-            let names = os_bt_connected.join(", ");
+            let names = os_bt_connected
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let os_bt_ids: Vec<String> = os_bt_connected.iter().map(|(id, _)| id.clone()).collect();
             let can_pair_direct =
                 snap.running && snap.ready && snap.pairing_seconds_left.is_none();
             let mut card_actions = div().flex().items_center().flex_wrap().gap_2();
@@ -263,7 +268,17 @@ impl PairingApp {
                     "+ Pair to Instant Wake",
                     true,
                     theme::Tone::Primary,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(move |this, _, _, cx| {
+                        // On Linux, cleanly disconnect the old BlueZ links first so
+                        // hid-nintendo doesn't hold ghost hidraw devices during re-pairing.
+                        #[cfg(target_os = "linux")]
+                        for id in &os_bt_ids {
+                            let _ = this
+                                .backend
+                                .send(crate::bluetooth::Command::Disconnect(id.clone()));
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = &os_bt_ids;
                         this.direct_hci.begin_pairing_window(60);
                         cx.notify();
                     }),

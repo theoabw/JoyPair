@@ -698,6 +698,15 @@ impl VirtualPads {
             }
             self.native_targets
                 .retain(|key, _| active_keys.contains(key.as_str()));
+            const PLAYER_LED_PATTERNS: [u8; 4] = [0x01, 0x03, 0x07, 0x0F];
+            for (slot_idx, out) in desired.iter().enumerate() {
+                let led_mask = PLAYER_LED_PATTERNS[slot_idx.min(3)];
+                for src_key in &out.source_keys {
+                    if let Some(dev) = self.native_targets.get_mut(src_key) {
+                        dev.set_player_led_mask(led_mask);
+                    }
+                }
+            }
             self.labels
                 .retain(|key, _| self.native_targets.contains_key(key));
             for (key, dev) in &mut self.native_targets {
