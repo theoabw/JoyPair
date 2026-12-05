@@ -80,7 +80,9 @@ If you only have a single built-in Bluetooth adapter, you can still bind it unde
 
 ### Updating JoyPair on Windows
 
-The official Windows ZIP checks GitHub Releases in the background. When **Settings · Update ready** appears, open **Settings** and click **Restart to update** when you're done using your controllers. JoyPair verifies the ZIP, updates the executables in the extracted folder, and reopens with your existing settings and pairings. You can also use **Check for updates** in Settings.
+The official Windows ZIP checks GitHub Releases at startup and once a day while JoyPair is running. To opt out, turn off **Automatically check for updates** under **Settings → Software updates**. You can still use **Check for updates** there.
+
+When **Settings · Update ready** appears, open **Settings** and click **Restart to update** when you're done using your controllers. JoyPair verifies the ZIP, updates the executables in the extracted folder, and reopens with your existing settings and pairings.
 
 Extract the ZIP to a folder your Windows account can write to and launch `joypair.exe` from there. If you're upgrading from a version that predates **Software updates**, download and extract the current ZIP once to get the updater.
 

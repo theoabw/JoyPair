@@ -159,6 +159,8 @@ pub struct Config {
     pub start_with_windows: bool,
     /// Hide to the system tray instead of quitting when closing the window in Direct HCI mode.
     pub minimize_to_tray: bool,
+    /// Check for Windows releases at startup and periodically while running.
+    pub automatic_update_checks: bool,
 }
 
 impl Default for Config {
@@ -178,6 +180,7 @@ impl Default for Config {
             direct_hci_adapter: None,
             start_with_windows: false,
             minimize_to_tray: true,
+            automatic_update_checks: true,
         }
     }
 }
@@ -232,7 +235,7 @@ impl Config {
                 .map_err(|error| format!("Couldn't create settings folder: {error}"))?;
         }
         let text = format!(
-            "mode={}\ntheme={}\nauto_repair={}\nauto_pair_any={}\ninput_monitoring={}\nvirtual_gamepad={}\nvirtual_gamepad_kind={}\ndsu_server={}\nmerge_joycons={}\nswap_ab_xy={}\ndirect_hci_sleep_on_stop={}\ndirect_hci_adapter={}\nstart_with_windows={}\nminimize_to_tray={}\n",
+            "mode={}\ntheme={}\nauto_repair={}\nauto_pair_any={}\ninput_monitoring={}\nvirtual_gamepad={}\nvirtual_gamepad_kind={}\ndsu_server={}\nmerge_joycons={}\nswap_ab_xy={}\ndirect_hci_sleep_on_stop={}\ndirect_hci_adapter={}\nstart_with_windows={}\nminimize_to_tray={}\nautomatic_update_checks={}\n",
             self.mode.as_str(),
             self.theme.as_str(),
             self.auto_repair,
@@ -246,7 +249,8 @@ impl Config {
             self.direct_hci_sleep_on_stop,
             self.direct_hci_adapter.as_deref().unwrap_or(""),
             self.start_with_windows,
-            self.minimize_to_tray
+            self.minimize_to_tray,
+            self.automatic_update_checks
         );
         fs::write(path, text).map_err(|error| format!("Couldn't save settings: {error}"))
     }
@@ -337,6 +341,11 @@ impl Config {
                         config.minimize_to_tray = parsed;
                     }
                 }
+                "automatic_update_checks" => {
+                    if let Some(parsed) = parse_bool(value) {
+                        config.automatic_update_checks = parsed;
+                    }
+                }
                 // Older builds stored a grace period. Unpairing is immediate
                 // now, so the key is accepted and ignored.
                 "grace_seconds" => {}
@@ -388,6 +397,7 @@ mod tests {
         assert!(config.virtual_gamepad);
         assert!(!config.merge_joycons);
         assert!(config.swap_ab_xy);
+        assert!(config.automatic_update_checks);
 
         let config = Config::parse("auto_repair=0\nauto_pair_any=not-a-bool\n");
         assert!(!config.auto_repair);
@@ -426,6 +436,7 @@ mod tests {
             direct_hci_adapter: Some("0B05:190E".into()),
             start_with_windows: true,
             minimize_to_tray: false,
+            automatic_update_checks: false,
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

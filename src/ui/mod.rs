@@ -399,6 +399,9 @@ impl PairingApp {
         let direct_hci = DirectHciService::start_with_bluez(input_settings, backend.command_sender());
         #[cfg(not(target_os = "linux"))]
         let direct_hci = DirectHciService::start(input_settings);
+        #[cfg(windows)]
+        let updates = (!preview_mode && crate::updater::enabled())
+            .then(|| updates::Updates::new(config.automatic_update_checks));
         let mut app = Self {
             backend,
             state: ViewState::default(),
@@ -422,7 +425,7 @@ impl PairingApp {
             expanded_input_cards: std::collections::HashSet::new(),
             quitting: false,
             #[cfg(windows)]
-            updates: (!preview_mode && crate::updater::enabled()).then(updates::Updates::new),
+            updates,
             #[cfg(any(windows, target_os = "linux"))]
             tray: None,
         };
@@ -452,7 +455,7 @@ impl PairingApp {
                         this.poll();
                         #[cfg(windows)]
                         if let Some(updates) = &mut this.updates {
-                            updates.poll();
+                            updates.poll(this.settings.config.automatic_update_checks);
                         }
                         #[cfg(target_os = "linux")]
                         if this.direct_hci_snapshot.needs_relaunch && !this.quitting {
