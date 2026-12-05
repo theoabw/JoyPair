@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=JoyPair
+Comment=Pair and wake Nintendo Switch controllers
+Exec=/usr/bin/joypair
+Icon=joypair
+Terminal=false
+StartupWMClass=io.github.theoabw.JoyPair
+Categories=Game;
+Keywords=Bluetooth;Controller;Joy-Con;

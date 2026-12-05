@@ -5,6 +5,8 @@ mod preview;
 mod settings;
 mod theme;
 #[cfg(windows)]
+mod updates;
+#[cfg(windows)]
 mod tray;
 #[cfg(target_os = "linux")]
 #[path = "tray_linux.rs"]
@@ -82,7 +84,17 @@ pub fn run() -> Result<(), String> {
 /// (`--minimized`) when launched at OS login.
 pub fn run_with_options(start_minimized: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    crate::startup::ensure_linux_desktop_icon(APP_LOGO_DARK_PNG);
+    let app_id = if std::env::current_exe()
+        .is_ok_and(|exe| exe == std::path::Path::new("/usr/bin/joypair"))
+        && std::path::Path::new("/usr/share/applications/io.github.theoabw.JoyPair.desktop").is_file()
+    {
+        "io.github.theoabw.JoyPair"
+    } else {
+        crate::startup::ensure_linux_desktop_icon(APP_LOGO_DARK_PNG);
+        "joypair"
+    };
+    #[cfg(not(target_os = "linux"))]
+    let app_id = "joypair";
 
     let auto_scan = auto_scan_enabled(std::env::var("JOYPAIR_AUTO_SCAN").ok().as_deref());
     let preview_mode = preview_enabled(std::env::var("JOYPAIR_PREVIEW").ok().as_deref());
@@ -97,7 +109,7 @@ pub fn run_with_options(start_minimized: bool) -> Result<(), String> {
                 title: Some("JoyPair".into()),
                 ..Default::default()
             }),
-            app_id: Some("joypair".into()),
+            app_id: Some(app_id.into()),
             ..Default::default()
         };
         let mut hide_on_launch = false;
@@ -332,6 +344,8 @@ struct PairingApp {
     direct_log_open: bool,
     expanded_input_cards: std::collections::HashSet<String>,
     quitting: bool,
+    #[cfg(windows)]
+    updates: Option<updates::Updates>,
     #[cfg(any(windows, target_os = "linux"))]
     tray: Option<tray::Tray>,
 }
@@ -385,6 +399,9 @@ impl PairingApp {
         let direct_hci = DirectHciService::start_with_bluez(input_settings, backend.command_sender());
         #[cfg(not(target_os = "linux"))]
         let direct_hci = DirectHciService::start(input_settings);
+        #[cfg(windows)]
+        let updates = (!preview_mode && crate::updater::enabled())
+            .then(|| updates::Updates::new(config.automatic_update_checks));
         let mut app = Self {
             backend,
             state: ViewState::default(),
@@ -407,6 +424,8 @@ impl PairingApp {
             direct_log_open: false,
             expanded_input_cards: std::collections::HashSet::new(),
             quitting: false,
+            #[cfg(windows)]
+            updates,
             #[cfg(any(windows, target_os = "linux"))]
             tray: None,
         };
@@ -434,6 +453,10 @@ impl PairingApp {
                 if this
                     .update(cx, |this, cx| {
                         this.poll();
+                        #[cfg(windows)]
+                        if let Some(updates) = &mut this.updates {
+                            updates.poll(this.settings.config.automatic_update_checks);
+                        }
                         #[cfg(target_os = "linux")]
                         if this.direct_hci_snapshot.needs_relaunch && !this.quitting {
                             this.quitting = true;
@@ -1095,7 +1118,7 @@ impl PairingApp {
                     .px_2()
                     .py_3()
                     .child(self.nav_item("nav-controllers", "Controllers", View::Controllers, cx))
-                    .child(self.nav_item("nav-settings", "Settings", View::Settings, cx)),
+                    .child(self.nav_item("nav-settings", self.settings_nav_label(), View::Settings, cx)),
             )
             .child(
                 div()
@@ -1136,6 +1159,14 @@ impl PairingApp {
                             .child(format!("JoyPair {}", env!("CARGO_PKG_VERSION"))),
                     ),
             )
+    }
+
+    fn settings_nav_label(&self) -> &'static str {
+        #[cfg(windows)]
+        if self.updates.as_ref().is_some_and(updates::Updates::ready) {
+            return "Settings · Update ready";
+        }
+        "Settings"
     }
 
     fn main(&self, cx: &mut Context<Self>) -> Div {

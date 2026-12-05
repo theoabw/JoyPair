@@ -1,0 +1,17 @@
+# The release workflow stages the binaries built on Ubuntu 24.04 so both
+# packages ship the same build and use the same glibc baseline.
+pkgname=joypair
+pkgver="${JOYPAIR_VERSION//-/}"
+pkgrel=1
+pkgdesc='Pair and wake Nintendo Switch controllers'
+arch=('x86_64')
+url='https://github.com/theoabw/JoyPair'
+license=('MIT')
+depends=('bluez' 'bluez-utils' 'fontconfig' 'freetype2' 'gcc-libs' 'glibc' 'hicolor-icon-theme'
+         'kmod' 'libcap' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11'
+         'polkit' 'systemd' 'vulkan-icd-loader' 'wayland')
+options=('!strip' '!debug')
+
+package() {
+    cp -a "$startdir/payload/." "$pkgdir/"
+}

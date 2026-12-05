@@ -1026,6 +1026,10 @@ impl PairingApp {
         let mut body: Vec<AnyElement> = Vec::new();
         let mode = self.settings.config.mode;
 
+        #[cfg(windows)]
+        if let Some(updates) = &self.updates {
+            body.push(self.updates_card(updates, cx).into_any_element());
+        }
         body.push(self.mode_selector_card(cx).into_any_element());
         body.push(self.appearance_card(cx).into_any_element());
         body.push(self.background_startup_card(cx).into_any_element());

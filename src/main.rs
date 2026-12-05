@@ -2,6 +2,11 @@
 
 fn main() {
     #[cfg(windows)]
+    if let Some(code) = joypair::updater::handle_helper(acquire_single_instance_mutex) {
+        std::process::exit(code);
+    }
+
+    #[cfg(windows)]
     if let Some(code) = joypair::direct_hci::driver_winusb::maybe_handle_internal_cli_args() {
         std::process::exit(code);
     }
@@ -15,7 +20,10 @@ fn main() {
     let is_relaunch = std::env::args().any(|arg| arg == "--relaunch");
 
     #[cfg(windows)]
-    let _single_instance_guard = match acquire_single_instance_mutex() {
+    let update_relaunch = std::env::args_os().any(|arg| arg == joypair::updater::RELAUNCH_ARG);
+
+    #[cfg(windows)]
+    let _single_instance_guard = match acquire_windows_instance(update_relaunch) {
         Some(guard) => guard,
         None => {
             if !start_minimized {
@@ -24,6 +32,11 @@ fn main() {
             return;
         }
     };
+
+    #[cfg(windows)]
+    if update_relaunch {
+        joypair::updater::cleanup_after_restart();
+    }
 
     #[cfg(target_os = "linux")]
     let _single_instance_guard = match acquire_linux_single_instance_lock(is_relaunch) {
@@ -72,6 +85,20 @@ impl Drop for SingleInstanceGuard {
             let _ = windows::Win32::Foundation::CloseHandle(self.0);
         }
     }
+}
+
+#[cfg(windows)]
+fn acquire_windows_instance(wait_for_previous: bool) -> Option<SingleInstanceGuard> {
+    let attempts = if wait_for_previous { 60 } else { 1 };
+    for attempt in 0..attempts {
+        if let Some(guard) = acquire_single_instance_mutex() {
+            return Some(guard);
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    None
 }
 
 #[cfg(windows)]

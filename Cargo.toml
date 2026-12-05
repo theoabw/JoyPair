@@ -35,6 +35,13 @@ libc = "=0.2.180"
 zbus = { version = "5", default-features = false, features = ["blocking-api"] }
 
 [target.'cfg(windows)'.dependencies]
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 windows = { version = "0.62", features = [
     "Devices_Enumeration",
     "Devices_Bluetooth",

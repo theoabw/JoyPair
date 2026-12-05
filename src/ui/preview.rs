@@ -20,6 +20,7 @@ pub(super) fn config() -> Config {
         direct_hci_adapter: None,
         start_with_windows: false,
         minimize_to_tray: true,
+        automatic_update_checks: false,
     }
 }
 
