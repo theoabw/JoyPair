@@ -417,10 +417,10 @@ impl PairingApp {
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(theme::palette().yellow))
-                                .child("Recommended only with 2+ Bluetooth adapters"),
+                                .child("Note: Only one Bluetooth adapter found"),
                         )
                         .child(theme::muted(
-                            "Only one Bluetooth adapter was found on this PC. Taking it over for Direct HCI pauses BlueZ for Bluetooth headphones, mice, and keyboards until you restore it. On single-adapter Linux PCs, Standard Bluetooth (BlueZ) with Fast Page Scan is recommended instead.",
+                            "Direct HCI takes exclusive ownership of one Bluetooth radio, which pauses BlueZ for headphones, mice, and keyboards until you restore it. If you don't use Bluetooth for other devices on this PC, using your only adapter works fine — otherwise, stick with Standard Bluetooth (BlueZ) or add a second USB dongle.",
                         )),
                 );
             }
@@ -992,12 +992,12 @@ impl PairingApp {
                 if has_spare_adapter {
                     "Instant Wake (Direct HCI · Recommended)"
                 } else {
-                    "Instant Wake (Direct HCI · best with 2+ adapters)"
+                    "Instant Wake (Direct HCI)"
                 },
                 if has_spare_adapter {
-                    "2+ Bluetooth adapters detected — dedicate your spare USB dongle over Linux HCI_CHANNEL_USER for ~270 ms wakes, Sleep-on-Quit, and /dev/uhid Native Joy-Con passthrough while your main BlueZ adapter stays untouched."
+                    "2+ Bluetooth adapters detected — dedicate a spare adapter over Linux HCI_CHANNEL_USER for ~270 ms wakes, Sleep-on-Quit, and /dev/uhid Native Joy-Con passthrough while your main BlueZ adapter stays untouched."
                 } else {
-                    "Best if you have a second, dedicated Bluetooth adapter (2+ adapters total). Takes exclusive ownership of one radio over Linux HCI_CHANNEL_USER for ~270 ms wakes, Sleep-on-Quit, and /dev/uhid Native Joy-Con passthrough. Not recommended on single-adapter PCs because it pauses BlueZ on that radio."
+                    "Takes exclusive ownership of one Bluetooth adapter over Linux HCI_CHANNEL_USER for ~270 ms wakes, Sleep-on-Quit, and /dev/uhid Native Joy-Con passthrough. Works on a single adapter if you don't use Bluetooth for other devices; otherwise a second adapter is recommended so BlueZ keeps running for headphones, mice, and keyboards."
                 },
                 "Select",
                 current == AppMode::DirectHci,
