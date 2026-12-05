@@ -25,7 +25,20 @@ use super::{
     },
     store::KeyStore,
 };
-use crate::input::ControllerKind;
+use crate::{
+    bluetooth::Side,
+    input::{ControllerKind, StickCalibration},
+};
+
+const SPI_READ: u8 = 0x10;
+// Read the adjacent left and right stick records together. User records each
+// start with a two-byte validity marker.
+const FACTORY_STICKS: [u8; 5] = [0x3D, 0x60, 0, 0, 18];
+const USER_STICKS: [u8; 5] = [0x10, 0x80, 0, 0, 22];
+
+fn decode_user_stick(side: Side, record: &[u8]) -> Option<StickCalibration> {
+    StickCalibration::decode(side, record.strip_prefix(&[0xB2, 0xA1])?)
+}
 
 // HCI Command Opcodes
 pub const OPCODE_INQUIRY: u16 = 0x0401;
@@ -115,6 +128,8 @@ struct Connection {
     last_ack_at: Option<Instant>,
     wake_started: Option<Instant>,
     player_led: u8,
+    left_calibration: Option<StickCalibration>,
+    right_calibration: Option<StickCalibration>,
 }
 
 impl Connection {
@@ -145,6 +160,8 @@ impl Connection {
             last_ack_at: None,
             wake_started,
             player_led,
+            left_calibration: None,
+            right_calibration: None,
         }
     }
 
@@ -168,6 +185,27 @@ impl Connection {
         self.setup_queue.push_back((0x30, vec![self.player_led]));
         // 6. Enable Triggered Broadcom Fast Connect & SLEEP (0x08 0x00).
         self.setup_queue.push_back((0x08, vec![0x00]));
+        self.setup_queue
+            .push_back((SPI_READ, FACTORY_STICKS.to_vec()));
+        self.setup_queue.push_back((SPI_READ, USER_STICKS.to_vec()));
+    }
+
+    fn apply_stick_calibration_reply(&mut self, data: &[u8]) {
+        if let Some(block) = data
+            .strip_prefix(&FACTORY_STICKS)
+            .and_then(|block| block.get(..18))
+        {
+            self.left_calibration = StickCalibration::decode(Side::Left, &block[..9]);
+            self.right_calibration = StickCalibration::decode(Side::Right, &block[9..]);
+        } else if let Some(block) = data
+            .strip_prefix(&USER_STICKS)
+            .and_then(|block| block.get(..22))
+        {
+            self.left_calibration =
+                decode_user_stick(Side::Left, &block[..11]).or(self.left_calibration);
+            self.right_calibration =
+                decode_user_stick(Side::Right, &block[11..]).or(self.right_calibration);
+        }
     }
 }
 
@@ -1304,7 +1342,9 @@ impl HciHost {
                 if now.duration_since(*sent_at) < retry_timeout {
                     continue;
                 }
-                if *attempts < MAX_ATTEMPTS {
+                // Calibration is optional. Give each read one attempt so a
+                // controller that does not support it can finish setup promptly.
+                if *subcmd != SPI_READ && *attempts < MAX_ATTEMPTS {
                     let pkt_num = conn.packet_num;
                     conn.packet_num = (conn.packet_num + 1) & 0x0F;
                     let payload = l2cap::build_joycon_subcommand(pkt_num, *subcmd, args);
@@ -1369,15 +1409,20 @@ impl HciHost {
         let parsed = l2cap::parse_joycon_hid_packet(conn_kind, data);
         match parsed {
             Some(JoyConHidPacket::SubcmdReply { ack, subcmd, data }) => {
-                let was_ours = conn
-                    .inflight_subcmd
-                    .as_ref()
-                    .is_some_and(|(inflight_id, ..)| *inflight_id == subcmd);
+                let was_ours =
+                    conn.inflight_subcmd
+                        .as_ref()
+                        .is_some_and(|(inflight_id, args, ..)| {
+                            *inflight_id == subcmd
+                                && (subcmd != SPI_READ || data.starts_with(args) || ack & 0x80 == 0)
+                        });
                 if was_ours {
                     conn.inflight_subcmd = None;
                     conn.last_ack_at = Some(Instant::now());
                 }
-                if subcmd == 0x02
+                if was_ours && subcmd == SPI_READ && ack == 0x90 {
+                    conn.apply_stick_calibration_reply(&data);
+                } else if subcmd == 0x02
                     && let Some(detected) = l2cap::kind_from_device_info_reply(&data)
                 {
                     let addr = conn.addr;
@@ -1419,7 +1464,17 @@ impl HciHost {
                     )));
                 }
             }
-            Some(JoyConHidPacket::StandardInput(report)) => {
+            Some(JoyConHidPacket::StandardInput(mut report)) => {
+                if conn_kind != ControllerKind::JoyConRight
+                    && let Some(calibration) = conn.left_calibration
+                {
+                    report.left_stick = calibration.apply(report.left_stick);
+                }
+                if conn_kind != ControllerKind::JoyConLeft
+                    && let Some(calibration) = conn.right_calibration
+                {
+                    report.right_stick = calibration.apply(report.right_stick);
+                }
                 self.events.push_back(DirectHciEvent::InputReport {
                     addr: conn_addr,
                     kind: conn_kind,
@@ -1487,6 +1542,72 @@ mod tests {
         fn poll_packet(&mut self, _timeout_ms: u32) -> Result<Option<HciInbound>, String> {
             Ok(self.inbound.pop_front())
         }
+    }
+
+    #[test]
+    fn stick_calibration_reaches_full_range_and_prefers_valid_user_data() {
+        fn pack(x: u16, y: u16) -> [u8; 3] {
+            [x as u8, ((x >> 8) | (y << 4)) as u8, (y >> 4) as u8]
+        }
+
+        let mut host = HciHost::with_store(KeyStore::in_memory(), false);
+        let addr = BdAddr::parse("02:AA:BB:CC:DD:01").unwrap();
+        let mut conn =
+            Connection::new(1, addr, false, Some(ControllerKind::ProController), None, 1);
+        conn.interrupt.local_cid = 0x41;
+        conn.inflight_subcmd = Some((SPI_READ, FACTORY_STICKS.to_vec(), Instant::now(), 1));
+        host.connections.insert(1, conn);
+
+        let mut factory = vec![0; 15];
+        factory[0] = 0x21;
+        factory[13] = 0x90;
+        factory[14] = SPI_READ;
+        factory.extend_from_slice(&FACTORY_STICKS);
+        for pair in [
+            (1200, 1000),
+            (2100, 1900),
+            (1100, 1000),
+            (1900, 2100),
+            (1000, 1200),
+            (1300, 1100),
+        ] {
+            factory.extend_from_slice(&pack(pair.0, pair.1));
+        }
+        host.handle_l2cap_data(1, 0x41, &factory).unwrap();
+
+        host.connections.get_mut(&1).unwrap().inflight_subcmd =
+            Some((SPI_READ, USER_STICKS.to_vec(), Instant::now(), 1));
+        host.handle_l2cap_data(1, 0x41, &factory).unwrap();
+        assert!(host.connections[&1].inflight_subcmd.is_some());
+
+        let mut user = factory[..15].to_vec();
+        user.extend_from_slice(&USER_STICKS);
+        user.extend_from_slice(&[0xB2, 0xA1]);
+        for pair in [(950, 1000), (2050, 2000), (900, 1000)] {
+            user.extend_from_slice(&pack(pair.0, pair.1));
+        }
+        user.extend_from_slice(&[0xFF; 11]);
+        host.handle_l2cap_data(1, 0x41, &user).unwrap();
+
+        let mut input = [0; 49];
+        input[0] = 0x30;
+        input[6..9].copy_from_slice(&pack(3000, 2000));
+        input[9..12].copy_from_slice(&pack(1900, 900));
+        host.handle_l2cap_data(1, 0x41, &input).unwrap();
+        let report = host
+            .events
+            .iter()
+            .find_map(|event| match event {
+                DirectHciEvent::InputReport { report, .. } => Some(report),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((report.left_stick.x, report.left_stick.y), (1.0, 0.0));
+        assert_eq!((report.right_stick.x, report.right_stick.y), (0.0, -1.0));
+        assert_eq!(
+            (report.left_stick.raw_x, report.right_stick.raw_y),
+            (3000, 900)
+        );
     }
 
     #[test]

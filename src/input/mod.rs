@@ -31,6 +31,7 @@ use std::sync::{
 };
 
 pub use mapping::GamepadState;
+pub(crate) use protocol::StickCalibration;
 pub use protocol::{
     Buttons, ControllerKind, ImuSample, Link, ParsedReport, Stick, parse_standard_report,
 };

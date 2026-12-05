@@ -828,7 +828,7 @@ mod tests {
         assert_ne!(buttons & DS4_OPTIONS, 0);
         assert_eq!(report[6], DS4_SPECIAL_TOUCHPAD);
         assert_eq!(u16::from_le_bytes(report[9..11].try_into().unwrap()), 0x1234);
-        assert_eq!(i16::from_le_bytes(report[12..14].try_into().unwrap()), 160);
+        assert_eq!(i16::from_le_bytes(report[12..14].try_into().unwrap()), -160);
         assert_eq!(i16::from_le_bytes(report[14..16].try_into().unwrap()), -320);
         assert_eq!(i16::from_le_bytes(report[16..18].try_into().unwrap()), 80);
         assert_eq!(i16::from_le_bytes(report[20..22].try_into().unwrap()), 8192);

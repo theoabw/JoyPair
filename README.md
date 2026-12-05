@@ -94,7 +94,9 @@ Controller input features are optional and live under **Settings**:
 - Turning on **Cemuhook DSU motion server (UDP 26760)** streams calibrated 6-axis gyro and accelerometer data on `127.0.0.1:26760` for Dolphin, Cemu, Ryujinx, Yuzu, and PCSX2. It works standalone on both Windows and Linux, and exposes either a combined slot (when merged) or individual L/R slots (when split).
 - In Standard Bluetooth mode, leave the virtual gamepad off if Steam Input or a game already handles your Joy-Cons directly, otherwise you will get double input.
 
-Not implemented yet: Switch-specific HD Rumble haptic textures, SPI stick calibration, and custom key remapping.
+Direct HCI reads the controller's stored stick calibration for virtual gamepad output.
+
+Not implemented yet: Switch-specific HD Rumble haptic textures and custom key remapping.
 
 The HID report layout and mapping logic were informed by [BetterJoy](https://github.com/Davidobot/BetterJoy) by David Khachaturov (MIT). JoyPair is not affiliated with BetterJoy. See [NOTICE](NOTICE) for details.
 

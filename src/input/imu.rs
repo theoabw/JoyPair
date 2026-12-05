@@ -26,6 +26,9 @@ const STILL_DELTA_LSB: i32 = 35;
 /// Number of consecutive stationary samples required before updating the gyro bias.
 const STILL_WINDOW_SAMPLES: u32 = 30;
 
+/// Suppress small residual rates after estimating the stationary gyro bias.
+const GYRO_DEADZONE_DPS: f32 = 0.25;
+
 /// Calibrated 6-axis IMU reading in aligned controller coordinates.
 ///
 /// Aligned controller frame (holding upright, buttons facing up, shoulders away):
@@ -40,16 +43,16 @@ pub struct ImuReading {
 impl ImuReading {
     /// Encode as DualShock 4 `DS4_REPORT_EX` signed 16-bit `(gyro_xyz, accel_xyz)`.
     ///
-    /// DS4 right-handed coordinates: `+X = left`, `+Y = up`, `+Z = back (toward user)`.
+    /// DS4 right-handed coordinates: `+X = right`, `+Y = up`, `+Z = back (toward user)`.
     pub fn to_ds4_raw(self) -> ([i16; 3], [i16; 3]) {
         let clamp_i16 = |v: f32| v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
         let gyro = [
-            clamp_i16(self.gyro_dps[0] * DS4_GYRO_LSB_PER_DPS),
+            clamp_i16(-self.gyro_dps[0] * DS4_GYRO_LSB_PER_DPS),
             clamp_i16(self.gyro_dps[1] * DS4_GYRO_LSB_PER_DPS),
             clamp_i16(self.gyro_dps[2] * DS4_GYRO_LSB_PER_DPS),
         ];
         let accel = [
-            clamp_i16(self.accel_g[0] * DS4_ACCEL_LSB_PER_G),
+            clamp_i16(-self.accel_g[0] * DS4_ACCEL_LSB_PER_G),
             clamp_i16(self.accel_g[1] * DS4_ACCEL_LSB_PER_G),
             clamp_i16(self.accel_g[2] * DS4_ACCEL_LSB_PER_G),
         ];
@@ -98,7 +101,21 @@ impl GyroCalibrator {
             f32::from(sample.accel[1]),
             f32::from(sample.accel[2]),
         ];
-        convert_switch_imu(kind, raw_accel, raw_gyro)
+        let mut reading = convert_switch_imu(kind, raw_accel, raw_gyro);
+        let speed = reading
+            .gyro_dps
+            .iter()
+            .map(|axis| axis * axis)
+            .sum::<f32>()
+            .sqrt();
+        // A radial dead zone preserves the direction of deliberate rotation.
+        let scale = if speed <= GYRO_DEADZONE_DPS {
+            0.0
+        } else {
+            (speed - GYRO_DEADZONE_DPS) / speed
+        };
+        reading.gyro_dps = reading.gyro_dps.map(|axis| axis * scale);
+        reading
     }
 
     /// Current estimated raw gyro bias in LSB.
@@ -170,7 +187,7 @@ pub fn convert_switch_imu(
         }
     };
 
-    // Map aligned Switch frame (X=forward, Y=left, Z=up) -> DS4 frame (X=left, Y=up, Z=back)
+    // Map the Switch sensor axes to JoyPair's aligned controller axes.
     let accel_g = [
         sy / SWITCH_ACCEL_LSB_PER_G,
         sz / SWITCH_ACCEL_LSB_PER_G,
@@ -204,6 +221,20 @@ mod tests {
     }
 
     #[test]
+    fn ds4_uses_the_same_pitch_sign_as_native_sdl_switch_input() {
+        for (kind, sensor_y) in [
+            (ControllerKind::JoyConLeft, 1000.0),
+            (ControllerKind::JoyConRight, -1000.0),
+            (ControllerKind::ProController, 1000.0),
+        ] {
+            let motion = convert_switch_imu(kind, [0.0, sensor_y, 0.0], [0.0, sensor_y, 0.0]);
+            let (gyro, accel) = motion.to_ds4_raw();
+            assert_eq!(gyro, [-1120, 0, 0]);
+            assert_eq!(accel, [-2000, 0, 0]);
+        }
+    }
+
+    #[test]
     fn calibrator_removes_static_gyro_bias() {
         let mut cal = GyroCalibrator::new();
         let sample = ImuSample {
@@ -232,5 +263,28 @@ mod tests {
             cal.process(ControllerKind::ProController, sample);
         }
         assert_eq!(cal.bias(), [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn gyro_deadzone_clears_small_residuals_and_preserves_motion_direction() {
+        let mut cal = GyroCalibrator::new();
+        let kind = ControllerKind::JoyConLeft;
+        let mut sample = ImuSample {
+            accel: [0, 0, 4096],
+            gyro: [20, -15, 30],
+        };
+        for _ in 0..STILL_WINDOW_SAMPLES {
+            cal.process(kind, sample);
+        }
+
+        sample.gyro = [20, -13, 31];
+        let resting = cal.process(kind, sample);
+        assert_eq!(resting.gyro_dps, [0.0; 3]);
+        assert_eq!(resting.accel_g, [0.0, 1.0, 0.0]);
+
+        sample.gyro = [20, 85, 80];
+        let moving = cal.process(kind, sample);
+        assert!(moving.gyro_dps[0] > 6.5);
+        assert!((moving.gyro_dps[0] - 2.0 * moving.gyro_dps[1]).abs() < 1e-5);
     }
 }

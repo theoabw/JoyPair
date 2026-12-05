@@ -1,8 +1,8 @@
 //! Nintendo Switch HID report parsing.
 //!
 //! The report layout follows the public Nintendo Switch reverse-engineering
-//! notes and the behavior of BetterJoy. Values are uncalibrated until the
-//! controller's SPI calibration is read; this module only decodes packets.
+//! notes and the behavior of BetterJoy. Direct HCI can apply the controller's
+//! SPI stick calibration to the decoded values.
 
 use crate::bluetooth::Side;
 
@@ -161,9 +161,11 @@ impl Stick {
     /// Positive Y points up, matching XInput.
     pub fn from_raw(raw_x: u16, raw_y: u16) -> Self {
         let x = (raw_x as f32 - STICK_CENTER) / STICK_CENTER;
-        // BetterJoy's XInput mapping passes the decoded Y value through.
-        // Positive Y is up for XInput, so no sign flip is applied here.
         let y = (raw_y as f32 - STICK_CENTER) / STICK_CENTER;
+        Self::from_axes(raw_x, raw_y, x, y)
+    }
+
+    fn from_axes(raw_x: u16, raw_y: u16, x: f32, y: f32) -> Self {
         let magnitude = (x * x + y * y).sqrt();
         let (x, y) = if magnitude <= STICK_DEADZONE {
             (0.0, 0.0)
@@ -172,6 +174,67 @@ impl Stick {
             (x / magnitude * scaled, y / magnitude * scaled)
         };
         Self { x, y, raw_x, raw_y }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StickCalibration {
+    center: [u16; 2],
+    below: [u16; 2],
+    above: [u16; 2],
+}
+
+fn unpack_stick([low, middle, high]: [u8; 3]) -> [u16; 2] {
+    [
+        u16::from(low) | (u16::from(middle & 0x0F) << 8),
+        u16::from(middle >> 4) | (u16::from(high) << 4),
+    ]
+}
+
+impl StickCalibration {
+    pub(crate) fn decode(side: Side, data: &[u8]) -> Option<Self> {
+        let ([first, second, third], []) = data.as_chunks::<3>() else {
+            return None;
+        };
+        let pairs = [
+            unpack_stick(*first),
+            unpack_stick(*second),
+            unpack_stick(*third),
+        ];
+        let (center, below, above) = match side {
+            Side::Left => (pairs[1], pairs[2], pairs[0]),
+            Side::Right => (pairs[0], pairs[1], pairs[2]),
+        };
+        (0..2)
+            .all(|axis| {
+                below[axis] > 0
+                    && above[axis] > 0
+                    && below[axis] <= center[axis]
+                    && center[axis] + above[axis] <= 0x0FFF
+            })
+            .then_some(Self {
+                center,
+                below,
+                above,
+            })
+    }
+
+    pub(crate) fn apply(self, stick: Stick) -> Stick {
+        let normalize = |raw: u16, axis: usize| {
+            let offset = f32::from(raw) - f32::from(self.center[axis]);
+            let span = if offset < 0.0 {
+                self.below[axis]
+            } else {
+                self.above[axis]
+            };
+            offset / f32::from(span)
+        };
+        Stick::from_axes(
+            stick.raw_x,
+            stick.raw_y,
+            normalize(stick.raw_x, 0),
+            normalize(stick.raw_y, 1),
+        )
     }
 }
 
@@ -237,10 +300,8 @@ pub fn parse_standard_report(kind: ControllerKind, data: &[u8]) -> Option<Parsed
     buttons.home = shared & 0x10 != 0;
     buttons.capture = shared & 0x20 != 0;
 
-    let raw_left_x = u16::from(data[6]) | (u16::from(data[7] & 0x0F) << 8);
-    let raw_left_y = u16::from(data[7] >> 4) | (u16::from(data[8]) << 4);
-    let raw_right_x = u16::from(data[9]) | (u16::from(data[10] & 0x0F) << 8);
-    let raw_right_y = u16::from(data[10] >> 4) | (u16::from(data[11]) << 4);
+    let [raw_left_x, raw_left_y] = unpack_stick([data[6], data[7], data[8]]);
+    let [raw_right_x, raw_right_y] = unpack_stick([data[9], data[10], data[11]]);
 
     let left_stick = match kind {
         ControllerKind::JoyConLeft | ControllerKind::ProController => {
