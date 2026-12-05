@@ -140,8 +140,7 @@ fn run_input(options: Options) -> Result<(), String> {
     let settings = InputSettings {
         monitoring: true,
         virtual_gamepad: options.virtual_gamepad,
-        merge_joycons: true,
-        swap_ab_xy: false,
+        ..InputSettings::default()
     };
     let service = InputService::start(settings);
     println!(
@@ -341,8 +340,7 @@ fn run_direct(options: Options) -> Result<(), String> {
             let settings = InputSettings {
                 monitoring: true,
                 virtual_gamepad: options.virtual_gamepad,
-                merge_joycons: true,
-                swap_ab_xy: false,
+                ..InputSettings::default()
             };
             let mut pads = VirtualGamepadSink::new();
             if options.virtual_gamepad && !pads.driver_available() {

@@ -61,15 +61,16 @@ Direct HCI is still young. Here is what has actually been tested on real hardwar
 
 Standard Windows Bluetooth Mode works with any Windows 11 Bluetooth adapter and does not touch drivers.
 
-## Virtual Xbox 360 gamepad and input tester
+## Virtual gamepads, gyro, and input tester
 
 Controller input features are optional and live under **Settings**:
 
 - Each connected Joy-Con card stays compact by default (icon, wake time, battery). Click **Test inputs** on any controller to expand live sticks, buttons, and raw gyro/accel values.
-- Turning on **Virtual Xbox 360 controller** uses [ViGEmBus](https://github.com/ViGEm/ViGEmBus) to expose your Joy-Cons as an XInput pad. You can merge Left + Right into one controller (both show Player 1 LED 1, like on a Switch) or split them into separate pads with sequential P1-P4 LEDs. There is also a toggle to swap A/B and X/Y labels.
-- Leave the virtual gamepad off if you play through Steam Input or a game with native Joy-Con support, otherwise you will get double input. ViGEmBus must be installed separately; JoyPair never installs kernel drivers for you.
+- Turning on **Virtual controller (ViGEmBus)** uses [ViGEmBus](https://github.com/ViGEm/ViGEmBus) to expose your Joy-Cons as either an **Xbox 360 (XInput)** pad or a **DualShock 4 with 6-axis gyro** (`DS4_REPORT_EX`). DualShock 4 mode passes calibrated gyroscope and accelerometer data natively to Steam Input, Dolphin, Cemu, and Ryujinx. You can merge Left + Right into one controller (both show Player 1 LED 1, like on a Switch) or split them into separate pads with sequential P1-P4 LEDs, and toggle A/B and X/Y label swapping.
+- Turning on **Cemuhook DSU motion server (UDP 26760)** streams calibrated 6-axis gyro and accelerometer data on `127.0.0.1:26760` for Dolphin, Cemu, Ryujinx, Yuzu, and PCSX2. It works with or without ViGEmBus, and exposes either a combined slot (when merged) or individual L/R slots (when split).
+- In Standard Windows Bluetooth mode, leave the virtual gamepad off if Steam Input or a game already handles your Joy-Cons directly, otherwise you will get double input. ViGEmBus must be installed separately; JoyPair never installs kernel drivers for you.
 
-Not implemented yet: DSU motion server (UDP 26760), HD rumble, stick/IMU calibration, key remapping, and DualShock 4 emulation.
+Not implemented yet: HD rumble, SPI stick calibration, and custom key remapping.
 
 The HID report layout and mapping logic were informed by [BetterJoy](https://github.com/Davidobot/BetterJoy) by David Khachaturov (MIT). JoyPair is not affiliated with BetterJoy. See [NOTICE](NOTICE) for details.
 

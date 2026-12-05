@@ -568,19 +568,24 @@ impl PairingApp {
     }
 
     fn apply_input_settings(&mut self, mut next: InputSettings, cx: &mut Context<Self>) {
-        if !next.monitoring {
+        if !next.monitoring && self.settings.config.mode != AppMode::DirectHci {
             next.virtual_gamepad = false;
+            next.dsu_server = false;
         }
-        if next.virtual_gamepad {
+        if next.virtual_gamepad || next.dsu_server {
             next.monitoring = true;
         }
         if self.preview_mode {
             self.settings.config.input_monitoring = next.monitoring;
             self.settings.config.virtual_gamepad = next.virtual_gamepad;
+            self.settings.config.virtual_gamepad_kind = next.virtual_gamepad_kind;
+            self.settings.config.dsu_server = next.dsu_server;
             self.settings.config.merge_joycons = next.merge_joycons;
             self.settings.config.swap_ab_xy = next.swap_ab_xy;
             self.input_snapshot.monitoring = next.monitoring;
             self.input_snapshot.virtual_gamepad = next.virtual_gamepad;
+            self.input_snapshot.virtual_gamepad_kind = next.virtual_gamepad_kind;
+            self.input_snapshot.dsu_server = next.dsu_server;
             self.input_snapshot.merge_joycons = next.merge_joycons;
             self.input_snapshot.swap_ab_xy = next.swap_ab_xy;
             self.state.notice = Some("Design preview: settings were not saved or applied.".into());
@@ -590,14 +595,17 @@ impl PairingApp {
         let mut config = self.settings.config.clone();
         config.input_monitoring = next.monitoring;
         config.virtual_gamepad = next.virtual_gamepad;
+        config.virtual_gamepad_kind = next.virtual_gamepad_kind;
+        config.dsu_server = next.dsu_server;
         config.merge_joycons = next.merge_joycons;
         config.swap_ab_xy = next.swap_ab_xy;
         let save_error = config.save().err();
         self.settings.config = config;
         self.direct_hci.update_input_settings(next);
         let mut native_next = next;
-        if self.direct_hci_snapshot.running {
+        if self.settings.config.mode == AppMode::DirectHci || self.direct_hci_snapshot.running {
             native_next.virtual_gamepad = false;
+            native_next.dsu_server = false;
         }
         self.input.update_settings(native_next);
         if let Some(error) = save_error {

@@ -12,9 +12,15 @@ use std::{
 use hidapi::{BusType, HidApi, HidDevice};
 use vigem_client::{Client, Error as VigemError, TargetId, XGamepad, Xbox360Wired};
 
+use crate::config::VirtualGamepadKind;
+
 use super::{
     ControllerInput, ControllerKind, GamepadOutput, GamepadState, InputCommand, InputSettings,
-    InputSnapshot, Link, mapping,
+    InputSnapshot, Link,
+    ds4::{Ds4Frame, micros_to_ds4_timestamp, win::Ds4Target},
+    dsu::{DSU_DEFAULT_PORT, DsuServer, DsuSlotState, slot_from_gamepad},
+    imu::{GyroCalibrator, ImuReading},
+    mapping,
     protocol::{NEUTRAL_RUMBLE, NINTENDO_VENDOR_ID, parse_standard_report},
 };
 
@@ -67,6 +73,7 @@ pub(super) fn run(
                 &shared,
                 &settings,
                 false,
+                None,
                 Vec::new(),
                 Vec::new(),
                 Some(format!("Couldn't start the Windows HID API: {error}")),
@@ -114,7 +121,11 @@ pub(super) fn run(
                 devices.clear();
                 device_error = None;
             }
-            pads.sync(false, &settings, &[]);
+            let inactive = InputSettings {
+                dsu_server: false,
+                ..settings
+            };
+            pads.sync(false, &inactive, &[]);
             if last_publish.elapsed() >= Duration::from_millis(250) {
                 publish_snapshot(&shared, &settings, &pads, &devices, &device_error);
                 last_publish = Instant::now();
@@ -377,6 +388,7 @@ fn publish_snapshot(
         shared,
         settings,
         pads.driver_available,
+        pads.dsu_status(),
         controllers,
         outputs,
         pads.error().or_else(|| error.clone()),
@@ -388,6 +400,7 @@ fn publish(
     shared: &Arc<Mutex<InputSnapshot>>,
     settings: &InputSettings,
     driver_available: bool,
+    dsu_status: Option<String>,
     controllers: Vec<ControllerInput>,
     outputs: Vec<GamepadOutput>,
     error: Option<String>,
@@ -398,6 +411,9 @@ fn publish(
             supported: true,
             monitoring: settings.monitoring,
             virtual_gamepad: settings.virtual_gamepad,
+            virtual_gamepad_kind: settings.virtual_gamepad_kind,
+            dsu_server: settings.dsu_server,
+            dsu_status,
             merge_joycons: settings.merge_joycons,
             swap_ab_xy: settings.swap_ab_xy,
             driver_available,
@@ -409,12 +425,47 @@ fn publish(
     }
 }
 
+enum VirtualTarget {
+    Xbox360(Xbox360Wired<Rc<Client>>),
+    DualShock4(Ds4Target),
+}
+
+impl VirtualTarget {
+    fn kind(&self) -> VirtualGamepadKind {
+        match self {
+            Self::Xbox360(_) => VirtualGamepadKind::Xbox360,
+            Self::DualShock4(_) => VirtualGamepadKind::DualShock4,
+        }
+    }
+
+    fn detail(&self) -> &'static str {
+        match self {
+            Self::Xbox360(_) => "Virtual Xbox 360 controller",
+            Self::DualShock4(_) => "Virtual DualShock 4 (gyro)",
+        }
+    }
+}
+
+struct DesiredOutput {
+    label: String,
+    seed: String,
+    link: Link,
+    battery: u8,
+    charging: bool,
+    capture: bool,
+    state: GamepadState,
+    imu: Option<ImuReading>,
+}
+
 pub(crate) struct VirtualPads {
     client: Option<Rc<Client>>,
     pub(crate) driver_available: bool,
     connect_error: Option<String>,
-    targets: HashMap<String, Xbox360Wired<Rc<Client>>>,
+    targets: HashMap<String, VirtualTarget>,
     states: HashMap<String, GamepadState>,
+    calibrators: HashMap<String, GyroCalibrator>,
+    dsu: DsuServer,
+    started_at: Instant,
 }
 
 impl VirtualPads {
@@ -426,31 +477,41 @@ impl VirtualPads {
                 connect_error: None,
                 targets: HashMap::new(),
                 states: HashMap::new(),
+                calibrators: HashMap::new(),
+                dsu: DsuServer::new(DSU_DEFAULT_PORT),
+                started_at: Instant::now(),
             },
             Err(error) => Self {
                 client: None,
                 driver_available: false,
                 connect_error: Some(format!(
-                    "ViGEmBus isn't available ({error}). Install the ViGEmBus driver to use virtual gamepads. Pairing and input monitoring don't need it."
+                    "ViGEmBus isn't available ({error}). Install the ViGEmBus driver to use virtual gamepads. Pairing, input monitoring, and DSU motion don't need it."
                 )),
                 targets: HashMap::new(),
                 states: HashMap::new(),
+                calibrators: HashMap::new(),
+                dsu: DsuServer::new(DSU_DEFAULT_PORT),
+                started_at: Instant::now(),
             },
         }
     }
 
     pub(crate) fn error(&self) -> Option<String> {
-        self.connect_error.clone()
+        self.dsu.error().or_else(|| self.connect_error.clone())
+    }
+
+    pub(crate) fn dsu_status(&self) -> Option<String> {
+        self.dsu.status_line()
     }
 
     pub(crate) fn outputs(&self) -> Vec<GamepadOutput> {
         let mut outputs: Vec<GamepadOutput> = self
             .targets
-            .keys()
-            .map(|label| GamepadOutput {
+            .iter()
+            .map(|(label, target)| GamepadOutput {
                 label: label.clone(),
                 plugged: true,
-                detail: Some("Virtual Xbox 360 controller".into()),
+                detail: Some(target.detail().into()),
             })
             .collect();
         outputs.sort_by(|left, right| left.label.cmp(&right.label));
@@ -463,6 +524,41 @@ impl VirtualPads {
         settings: &InputSettings,
         controllers: &[ControllerInput],
     ) {
+        // Keep per-controller gyro calibrators in sync with connected controllers.
+        let active_keys: HashSet<&str> = controllers.iter().map(|c| c.key.as_str()).collect();
+        self.calibrators
+            .retain(|key, _| active_keys.contains(key.as_str()));
+
+        let mut imu_readings: HashMap<String, ImuReading> = HashMap::new();
+        for controller in controllers {
+            if let Some(sample) = controller.imu {
+                let cal = self.calibrators.entry(controller.key.clone()).or_default();
+                let reading = cal.process(controller.kind, sample);
+                imu_readings.insert(controller.key.clone(), reading);
+            }
+        }
+
+        let desired = desired_outputs(settings, controllers, &imu_readings);
+
+        // Update Cemuhook DSU UDP motion server (works independently of ViGEmBus).
+        self.dsu.set_enabled(settings.dsu_server);
+        if self.dsu.is_listening() {
+            let mut slots: [DsuSlotState; 4] = std::array::from_fn(|_| DsuSlotState::default());
+            for (idx, out) in desired.iter().take(4).enumerate() {
+                slots[idx] = slot_from_gamepad(
+                    &out.seed,
+                    idx as u8,
+                    out.link,
+                    out.battery,
+                    out.charging,
+                    out.capture,
+                    out.state,
+                    out.imu,
+                );
+            }
+            self.dsu.poll_and_push(slots);
+        }
+
         if !enabled {
             if !self.targets.is_empty() {
                 self.targets.clear();
@@ -473,52 +569,101 @@ impl VirtualPads {
         let Some(client) = &self.client else {
             return;
         };
-        let desired = desired_outputs(settings, controllers);
-        let desired_labels: HashSet<&str> =
-            desired.iter().map(|(label, _)| label.as_str()).collect();
-        self.targets
-            .retain(|label, _| desired_labels.contains(label.as_str()));
-        self.states
-            .retain(|label, _| desired_labels.contains(label.as_str()));
 
-        for (label, state) in desired {
-            if !self.targets.contains_key(&label) {
-                let mut target = Xbox360Wired::new(client.clone(), TargetId::XBOX360_WIRED);
-                if let Err(error) = target.plugin().and_then(|()| target.wait_ready()) {
-                    self.connect_error = Some(format!(
-                        "Couldn't create a virtual Xbox 360 controller: {error}"
-                    ));
-                    continue;
+        let target_kind = settings.virtual_gamepad_kind;
+        let desired_labels: HashSet<&str> =
+            desired.iter().map(|out| out.label.as_str()).collect();
+        self.targets.retain(|label, target| {
+            desired_labels.contains(label.as_str()) && target.kind() == target_kind
+        });
+        self.states
+            .retain(|label, _| self.targets.contains_key(label));
+
+        let ds4_timestamp = micros_to_ds4_timestamp(self.started_at.elapsed().as_micros());
+
+        for out in desired {
+            if !self.targets.contains_key(&out.label) {
+                let created = match target_kind {
+                    VirtualGamepadKind::Xbox360 => {
+                        let mut target = Xbox360Wired::new(client.clone(), TargetId::XBOX360_WIRED);
+                        target
+                            .plugin()
+                            .and_then(|()| target.wait_ready())
+                            .map(|()| VirtualTarget::Xbox360(target))
+                            .map_err(|error| {
+                                format!("Couldn't create a virtual Xbox 360 controller: {error}")
+                            })
+                    }
+                    VirtualGamepadKind::DualShock4 => Ds4Target::connect_and_plugin()
+                        .map(VirtualTarget::DualShock4)
+                        .map_err(|error| {
+                            format!("Couldn't create a virtual DualShock 4 controller: {error}")
+                        }),
+                };
+                match created {
+                    Ok(target) => {
+                        self.targets.insert(out.label.clone(), target);
+                        self.states.remove(&out.label);
+                    }
+                    Err(msg) => {
+                        self.connect_error = Some(msg);
+                        continue;
+                    }
                 }
-                self.targets.insert(label.clone(), target);
-                self.states.remove(&label);
             }
-            let Some(target) = self.targets.get_mut(&label) else {
+            let Some(target) = self.targets.get_mut(&out.label) else {
                 continue;
             };
-            if self.states.get(&label) == Some(&state) {
-                continue;
-            }
-            let report = XGamepad {
-                buttons: vigem_client::XButtons(state.buttons),
-                left_trigger: state.left_trigger,
-                right_trigger: state.right_trigger,
-                thumb_lx: state.thumb_lx,
-                thumb_ly: state.thumb_ly,
-                thumb_rx: state.thumb_rx,
-                thumb_ry: state.thumb_ry,
-            };
-            match target.update(&report) {
-                Ok(()) => {
-                    self.states.insert(label, state);
+            match target {
+                VirtualTarget::Xbox360(x360) => {
+                    if self.states.get(&out.label) == Some(&out.state) {
+                        continue;
+                    }
+                    let report = XGamepad {
+                        buttons: vigem_client::XButtons(out.state.buttons),
+                        left_trigger: out.state.left_trigger,
+                        right_trigger: out.state.right_trigger,
+                        thumb_lx: out.state.thumb_lx,
+                        thumb_ly: out.state.thumb_ly,
+                        thumb_rx: out.state.thumb_rx,
+                        thumb_ry: out.state.thumb_ry,
+                    };
+                    match x360.update(&report) {
+                        Ok(()) => {
+                            self.states.insert(out.label, out.state);
+                        }
+                        Err(error) if virtual_target_not_ready(&error) => {}
+                        Err(error) => {
+                            self.connect_error =
+                                Some(format!("Virtual controller update failed: {error}"));
+                        }
+                    }
                 }
-                Err(error) if virtual_target_not_ready(&error) => {
-                    // The target is plugged in but the driver is not accepting
-                    // reports yet. Retry on a later input frame; this is normal
-                    // for the first few updates after creation.
-                }
-                Err(error) => {
-                    self.connect_error = Some(format!("Virtual controller update failed: {error}"));
+                VirtualTarget::DualShock4(ds4) => {
+                    // Always submit DS4 frames when IMU is present so Steam/SDL gets
+                    // smooth continuous gyro updates with a monotonic timestamp.
+                    if out.imu.is_none() && self.states.get(&out.label) == Some(&out.state) {
+                        continue;
+                    }
+                    let frame = Ds4Frame {
+                        gamepad: out.state,
+                        touchpad_click: out.capture,
+                        battery: out.battery,
+                        charging: out.charging,
+                        imu: out.imu,
+                        timestamp: ds4_timestamp,
+                    };
+                    match ds4.update_ex(&frame) {
+                        Ok(()) => {
+                            self.states.insert(out.label, out.state);
+                        }
+                        Err(259 | 31 | 55 | 1167) => {}
+                        Err(code) => {
+                            self.connect_error = Some(format!(
+                                "Virtual DualShock 4 update failed (Win32 error {code})."
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -538,7 +683,8 @@ fn virtual_target_not_ready(error: &VigemError) -> bool {
 fn desired_outputs(
     settings: &InputSettings,
     controllers: &[ControllerInput],
-) -> Vec<(String, GamepadState)> {
+    imu_readings: &HashMap<String, ImuReading>,
+) -> Vec<DesiredOutput> {
     let left = controllers
         .iter()
         .find(|input| input.kind == ControllerKind::JoyConLeft);
@@ -559,18 +705,64 @@ fn desired_outputs(
                 (None, Some(_)) => "Joy-Con (R)",
                 (None, None) => unreachable!(),
             };
-            outputs.push((label.to_string(), state));
+            // Match BetterJoy: prefer Right Joy-Con IMU when merged, fall back to Left.
+            let primary = right.or(left);
+            let imu = primary.and_then(|c| imu_readings.get(&c.key).copied());
+            let battery = match (left, right) {
+                (Some(l), Some(r)) => l.battery.min(r.battery),
+                (Some(c), None) | (None, Some(c)) => c.battery,
+                (None, None) => 0,
+            };
+            let charging = left.is_some_and(|c| c.charging) || right.is_some_and(|c| c.charging);
+            let capture = left.is_some_and(|c| c.buttons.capture);
+            let link = primary.map(|c| c.link).unwrap_or(Link::Bluetooth);
+            let seed = primary.map(|c| c.key.clone()).unwrap_or_else(|| label.into());
+            outputs.push(DesiredOutput {
+                label: label.to_string(),
+                seed,
+                link,
+                battery,
+                charging,
+                capture,
+                state,
+                imu,
+            });
         }
         if let Some(pro) = pro {
-            outputs.push((
-                "Pro Controller".to_string(),
-                mapping::map_pro(pro, settings.swap_ab_xy),
-            ));
+            outputs.push(DesiredOutput {
+                label: "Pro Controller".to_string(),
+                seed: pro.key.clone(),
+                link: pro.link,
+                battery: pro.battery,
+                charging: pro.charging,
+                capture: pro.buttons.capture,
+                state: mapping::map_pro(pro, settings.swap_ab_xy),
+                imu: imu_readings.get(&pro.key).copied(),
+            });
         }
     } else {
-        for controller in controllers {
+        for (idx, controller) in controllers.iter().enumerate() {
             let state = mapping::map_single(controller, settings.swap_ab_xy);
-            outputs.push((controller.kind.label().to_string(), state));
+            let label = if controllers
+                .iter()
+                .filter(|c| c.kind == controller.kind)
+                .count()
+                > 1
+            {
+                format!("{} #{}", controller.kind.label(), idx + 1)
+            } else {
+                controller.kind.label().to_string()
+            };
+            outputs.push(DesiredOutput {
+                label,
+                seed: controller.key.clone(),
+                link: controller.link,
+                battery: controller.battery,
+                charging: controller.charging,
+                capture: controller.buttons.capture,
+                state,
+                imu: imu_readings.get(&controller.key).copied(),
+            });
         }
     }
     outputs

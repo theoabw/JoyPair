@@ -2,7 +2,7 @@
 
 use gpui::{AnyElement, Context, Div, FontWeight, IntoElement, div, prelude::*, px, rgb, rgba};
 
-use crate::config::{AppMode, ThemePreference};
+use crate::config::{AppMode, ThemePreference, VirtualGamepadKind};
 use crate::direct_hci::{AdapterInfo, service::DirectHciSnapshot};
 use crate::input::ControllerKind;
 
@@ -549,16 +549,38 @@ impl PairingApp {
     fn direct_gamepad_strip(&self, cx: &mut Context<Self>) -> Div {
         let snap = &self.direct_hci_snapshot;
         let vpad_on = self.settings.config.virtual_gamepad;
-        let (dot_color, summary) = if !vpad_on {
+        let kind_label = self.settings.config.virtual_gamepad_kind.label();
+        let dsu_on = self.settings.config.dsu_server;
+        let dsu_suffix = if dsu_on {
+            match &snap.dsu_status {
+                Some(status) => format!(" · DSU {status}"),
+                None => " · DSU UDP 26760".to_string(),
+            }
+        } else {
+            String::new()
+        };
+        let (dot_color, summary) = if !vpad_on && !dsu_on {
             (
                 theme::palette().subtle,
-                "Virtual Xbox 360 gamepad is off — enable it in Settings for XInput games.".to_string(),
+                "Virtual controller & DSU motion are off — enable in Settings for Steam, PC games, or emulators.".to_string(),
+            )
+        } else if !vpad_on && dsu_on {
+            (
+                theme::palette().green,
+                format!(
+                    "DSU motion server active{}",
+                    snap.dsu_status
+                        .as_deref()
+                        .map(|s| format!(": {s}"))
+                        .unwrap_or_else(|| " on 127.0.0.1:26760".into())
+                ),
             )
         } else if !snap.driver_available {
             (
                 theme::palette().yellow,
-                "ViGEmBus driver not detected — install ViGEmBus for virtual Xbox 360 output."
-                    .to_string(),
+                format!(
+                    "ViGEmBus driver not detected — install ViGEmBus for virtual {kind_label} output.{dsu_suffix}"
+                ),
             )
         } else if snap.outputs.iter().any(|o| o.plugged) {
             let names: Vec<_> = snap
@@ -569,13 +591,14 @@ impl PairingApp {
                 .collect();
             (
                 theme::palette().green,
-                format!("Xbox 360 gamepad active: {}", names.join(", ")),
+                format!("{kind_label} active: {}{dsu_suffix}", names.join(", ")),
             )
         } else {
             (
                 theme::palette().green,
-                "Xbox 360 gamepad ready (ViGEmBus detected) — will plug in when a Joy-Con wakes."
-                    .to_string(),
+                format!(
+                    "{kind_label} ready (ViGEmBus detected) — plugs in when a Joy-Con wakes.{dsu_suffix}"
+                ),
             )
         };
 
@@ -886,12 +909,38 @@ impl PairingApp {
         } else {
             &self.input_snapshot.outputs
         };
+        let dsu_status = if is_direct {
+            self.direct_hci_snapshot.dsu_status.as_deref()
+        } else {
+            self.input_snapshot.dsu_status.as_deref()
+        };
         let monitoring = self.settings.config.input_monitoring;
         let virtual_gamepad = self.settings.config.virtual_gamepad;
+        let vpad_kind = self.settings.config.virtual_gamepad_kind;
+        let dsu_server = self.settings.config.dsu_server;
         let merge = self.settings.config.merge_joycons;
         let swap = self.settings.config.swap_ab_xy;
 
-        let mut card = theme::card().child(theme::section_label("VIRTUAL GAMEPAD & INPUT"));
+        let kind_choice = |id: &'static str, target: VirtualGamepadKind, cx: &mut Context<Self>| {
+            let selected = vpad_kind == target;
+            theme::button(
+                id,
+                target.label(),
+                virtual_gamepad,
+                if selected {
+                    theme::Tone::Primary
+                } else {
+                    theme::Tone::Secondary
+                },
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = this.input_settings();
+                    next.virtual_gamepad_kind = target;
+                    this.apply_input_settings(next, cx);
+                }),
+            )
+        };
+
+        let mut card = theme::card().child(theme::section_label("VIRTUAL GAMEPAD & MOTION"));
         if !is_direct {
             card = card.child(theme::toggle(
                 "toggle-input-monitoring",
@@ -904,6 +953,7 @@ impl PairingApp {
                     next.monitoring = !next.monitoring;
                     if !next.monitoring {
                         next.virtual_gamepad = false;
+                        next.dsu_server = false;
                     }
                     this.apply_input_settings(next, cx);
                 }),
@@ -913,8 +963,8 @@ impl PairingApp {
         card = card
             .child(theme::toggle(
                 "toggle-virtual-gamepad",
-                "Virtual Xbox 360 controller (ViGEmBus)",
-                "Exposes connected Joy-Cons as an XInput Xbox 360 gamepad. Turn off if a game handles Joy-Cons natively (e.g. Steam Input).",
+                "Virtual controller (ViGEmBus)",
+                "Exposes connected Joy-Cons as an Xbox 360 or DualShock 4 (with gyro) controller. Turn off in Standard BT mode if Steam Input handles your Joy-Cons directly.",
                 virtual_gamepad,
                 true,
                 cx.listener(|this, _, _, cx| {
@@ -926,12 +976,55 @@ impl PairingApp {
                     this.apply_input_settings(next, cx);
                 }),
             ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(kind_choice("vpad-kind-x360", VirtualGamepadKind::Xbox360, cx))
+                            .child(kind_choice("vpad-kind-ds4", VirtualGamepadKind::DualShock4, cx)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::palette().subtle))
+                            .child("Xbox 360 works with every XInput game. DualShock 4 (Gyro) passes 6-axis motion natively to Steam Input, Dolphin, Cemu, and Ryujinx."),
+                    ),
+            )
+            .child(theme::toggle(
+                "toggle-dsu-server",
+                "Cemuhook DSU motion server (UDP 26760)",
+                match dsu_status {
+                    Some(status) if dsu_server => {
+                        format!("Listening on {status}. Works with Dolphin, Cemu, Ryujinx, and Yuzu without needing ViGEmBus.")
+                    }
+                    _ => "Streams calibrated 6-axis gyro and accel on 127.0.0.1:26760 for Dolphin, Cemu, Ryujinx, and Yuzu (no ViGEmBus required).".into(),
+                },
+                dsu_server,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    let mut next = this.input_settings();
+                    next.dsu_server = !next.dsu_server;
+                    if next.dsu_server {
+                        next.monitoring = true;
+                    }
+                    this.apply_input_settings(next, cx);
+                }),
+            ))
             .child(theme::toggle(
                 "toggle-merge-joycons",
                 "Merge Joy-Cons into one gamepad",
-                "Presents a left and right Joy-Con as one Xbox controller. Turn off for two separate pads.",
+                "Presents a left and right Joy-Con as one controller (using the right Joy-Con gyro). Turn off for two separate pads or independent L/R motion.",
                 merge,
-                virtual_gamepad,
+                virtual_gamepad || dsu_server,
                 cx.listener(|this, _, _, cx| {
                     let mut next = this.input_settings();
                     next.merge_joycons = !next.merge_joycons;
@@ -941,9 +1034,9 @@ impl PairingApp {
             .child(theme::toggle(
                 "toggle-swap-abxy",
                 "Swap A/B and X/Y",
-                "Off keeps physical positions (Nintendo B becomes Xbox A). On keeps the printed labels.",
+                "Off keeps physical positions (Nintendo B becomes Xbox A / DS4 Cross). On keeps the printed labels.",
                 swap,
-                virtual_gamepad,
+                virtual_gamepad || dsu_server,
                 cx.listener(|this, _, _, cx| {
                     let mut next = this.input_settings();
                     next.swap_ab_xy = !next.swap_ab_xy;
