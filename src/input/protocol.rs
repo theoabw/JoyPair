@@ -1,8 +1,10 @@
 //! Nintendo Switch HID report parsing.
 //!
 //! The report layout follows the public Nintendo Switch reverse-engineering
-//! notes and the behavior of BetterJoy. Values are uncalibrated until the
-//! controller's SPI calibration is read; this module only decodes packets.
+//! notes and the behavior of BetterJoy. Direct HCI can apply the controller's
+//! SPI stick calibration to the decoded values.
+
+use std::time::Instant;
 
 use crate::bluetooth::Side;
 
@@ -161,9 +163,11 @@ impl Stick {
     /// Positive Y points up, matching XInput.
     pub fn from_raw(raw_x: u16, raw_y: u16) -> Self {
         let x = (raw_x as f32 - STICK_CENTER) / STICK_CENTER;
-        // BetterJoy's XInput mapping passes the decoded Y value through.
-        // Positive Y is up for XInput, so no sign flip is applied here.
         let y = (raw_y as f32 - STICK_CENTER) / STICK_CENTER;
+        Self::from_axes(raw_x, raw_y, x, y)
+    }
+
+    fn from_axes(raw_x: u16, raw_y: u16, x: f32, y: f32) -> Self {
         let magnitude = (x * x + y * y).sqrt();
         let (x, y) = if magnitude <= STICK_DEADZONE {
             (0.0, 0.0)
@@ -175,10 +179,82 @@ impl Stick {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StickCalibration {
+    center: [u16; 2],
+    below: [u16; 2],
+    above: [u16; 2],
+}
+
+fn unpack_stick([low, middle, high]: [u8; 3]) -> [u16; 2] {
+    [
+        u16::from(low) | (u16::from(middle & 0x0F) << 8),
+        u16::from(middle >> 4) | (u16::from(high) << 4),
+    ]
+}
+
+impl StickCalibration {
+    pub(crate) fn decode(side: Side, data: &[u8]) -> Option<Self> {
+        let ([first, second, third], []) = data.as_chunks::<3>() else {
+            return None;
+        };
+        let pairs = [
+            unpack_stick(*first),
+            unpack_stick(*second),
+            unpack_stick(*third),
+        ];
+        let (center, below, above) = match side {
+            Side::Left => (pairs[1], pairs[2], pairs[0]),
+            Side::Right => (pairs[0], pairs[1], pairs[2]),
+        };
+        (0..2)
+            .all(|axis| {
+                below[axis] > 0
+                    && above[axis] > 0
+                    && below[axis] <= center[axis]
+                    && center[axis] + above[axis] <= 0x0FFF
+            })
+            .then_some(Self {
+                center,
+                below,
+                above,
+            })
+    }
+
+    pub(crate) fn apply(self, stick: Stick) -> Stick {
+        let normalize = |raw: u16, axis: usize| {
+            let offset = f32::from(raw) - f32::from(self.center[axis]);
+            let span = if offset < 0.0 {
+                self.below[axis]
+            } else {
+                self.above[axis]
+            };
+            offset / f32::from(span)
+        };
+        Stick::from_axes(
+            stick.raw_x,
+            stick.raw_y,
+            normalize(stick.raw_x, 0),
+            normalize(stick.raw_y, 1),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImuSample {
     pub accel: [i16; 3],
     pub gyro: [i16; 3],
+    pub(crate) received_at: Instant,
+}
+
+impl Default for ImuSample {
+    fn default() -> Self {
+        Self {
+            accel: [0; 3],
+            gyro: [0; 3],
+            received_at: Instant::now(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -237,10 +313,8 @@ pub fn parse_standard_report(kind: ControllerKind, data: &[u8]) -> Option<Parsed
     buttons.home = shared & 0x10 != 0;
     buttons.capture = shared & 0x20 != 0;
 
-    let raw_left_x = u16::from(data[6]) | (u16::from(data[7] & 0x0F) << 8);
-    let raw_left_y = u16::from(data[7] >> 4) | (u16::from(data[8]) << 4);
-    let raw_right_x = u16::from(data[9]) | (u16::from(data[10] & 0x0F) << 8);
-    let raw_right_y = u16::from(data[10] >> 4) | (u16::from(data[11]) << 4);
+    let [raw_left_x, raw_left_y] = unpack_stick([data[6], data[7], data[8]]);
+    let [raw_right_x, raw_right_y] = unpack_stick([data[9], data[10], data[11]]);
 
     let left_stick = match kind {
         ControllerKind::JoyConLeft | ControllerKind::ProController => {
@@ -259,18 +333,25 @@ pub fn parse_standard_report(kind: ControllerKind, data: &[u8]) -> Option<Parsed
     let charging = battery_raw & 0x01 != 0;
     let battery = battery_raw & 0x0E;
 
-    let imu = if data[13..25].iter().any(|byte| *byte != 0) {
+    // Each full report contains three motion samples. The last populated one
+    // is closest to the time of this report.
+    let imu = if let Some(sample) = data[13..49]
+        .chunks_exact(12)
+        .rev()
+        .find(|sample| sample.iter().any(|byte| *byte != 0))
+    {
         Some(ImuSample {
             accel: [
-                i16::from_le_bytes([data[13], data[14]]),
-                i16::from_le_bytes([data[15], data[16]]),
-                i16::from_le_bytes([data[17], data[18]]),
+                i16::from_le_bytes([sample[0], sample[1]]),
+                i16::from_le_bytes([sample[2], sample[3]]),
+                i16::from_le_bytes([sample[4], sample[5]]),
             ],
             gyro: [
-                i16::from_le_bytes([data[19], data[20]]),
-                i16::from_le_bytes([data[21], data[22]]),
-                i16::from_le_bytes([data[23], data[24]]),
+                i16::from_le_bytes([sample[6], sample[7]]),
+                i16::from_le_bytes([sample[8], sample[9]]),
+                i16::from_le_bytes([sample[10], sample[11]]),
             ],
+            received_at: Instant::now(),
         })
     } else {
         None
@@ -300,6 +381,23 @@ mod tests {
         report[6..9].copy_from_slice(&[0x00, 0x08, 0x80]); // left at center
         report[9..12].copy_from_slice(&[0x00, 0x08, 0x80]); // right at center
         report
+    }
+
+    #[test]
+    fn full_report_uses_the_most_recent_populated_imu_sample() {
+        let mut data = report();
+        data[19..21].copy_from_slice(&12_i16.to_le_bytes());
+        data[43..45].copy_from_slice(&34_i16.to_le_bytes());
+        let read = |data: &[u8]| {
+            parse_standard_report(ControllerKind::JoyConLeft, data)
+                .unwrap()
+                .imu
+                .unwrap()
+                .gyro[0]
+        };
+        assert_eq!(read(&data), 34);
+        data[43..45].fill(0);
+        assert_eq!(read(&data), 12);
     }
 
     #[test]

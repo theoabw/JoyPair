@@ -5,6 +5,8 @@
 //! - Calibrated physical units (`g` and `deg/s`) for Cemuhook DSU (UDP 26760)
 //! - Sony DualShock 4 `DS4_REPORT_EX` 16-bit sensor values for ViGEmBus / Steam Input
 
+use std::time::{Duration, Instant};
+
 use super::protocol::{ControllerKind, ImuSample};
 
 /// Default Nintendo Switch accelerometer scale (`±8g`, 4096 LSB/g).
@@ -19,12 +21,16 @@ pub const DS4_ACCEL_LSB_PER_G: f32 = 8192.0;
 /// DualShock 4 gyroscope scale (16 LSB per deg/s).
 pub const DS4_GYRO_LSB_PER_DPS: f32 = 16.0;
 
-/// Maximum per-axis delta (in raw LSB) between consecutive samples to treat
-/// the controller as stationary during automatic gyro zero-bias estimation.
-const STILL_DELTA_LSB: i32 = 35;
+const STILL_WINDOW: Duration = Duration::from_millis(800);
+const MIN_STILL_SAMPLES: u32 = 20;
+const MAX_SAMPLE_AGE: Duration = Duration::from_millis(100);
+const INITIAL_BIAS_LIMIT_DPS: f32 = 5.0;
+const STILL_GYRO_SPREAD_DPS: f32 = 2.0;
+const MAX_BIAS_CHANGE_DPS: f32 = 0.35;
+const STILL_ACCEL_SPREAD_G: f32 = 0.05;
 
-/// Number of consecutive stationary samples required before updating the gyro bias.
-const STILL_WINDOW_SAMPLES: u32 = 30;
+/// Suppress small residual rates after estimating the stationary gyro bias.
+const GYRO_DEADZONE_DPS: f32 = 0.25;
 
 /// Calibrated 6-axis IMU reading in aligned controller coordinates.
 ///
@@ -40,16 +46,16 @@ pub struct ImuReading {
 impl ImuReading {
     /// Encode as DualShock 4 `DS4_REPORT_EX` signed 16-bit `(gyro_xyz, accel_xyz)`.
     ///
-    /// DS4 right-handed coordinates: `+X = left`, `+Y = up`, `+Z = back (toward user)`.
+    /// DS4 right-handed coordinates: `+X = right`, `+Y = up`, `+Z = back (toward user)`.
     pub fn to_ds4_raw(self) -> ([i16; 3], [i16; 3]) {
         let clamp_i16 = |v: f32| v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
         let gyro = [
-            clamp_i16(self.gyro_dps[0] * DS4_GYRO_LSB_PER_DPS),
+            clamp_i16(-self.gyro_dps[0] * DS4_GYRO_LSB_PER_DPS),
             clamp_i16(self.gyro_dps[1] * DS4_GYRO_LSB_PER_DPS),
             clamp_i16(self.gyro_dps[2] * DS4_GYRO_LSB_PER_DPS),
         ];
         let accel = [
-            clamp_i16(self.accel_g[0] * DS4_ACCEL_LSB_PER_G),
+            clamp_i16(-self.accel_g[0] * DS4_ACCEL_LSB_PER_G),
             clamp_i16(self.accel_g[1] * DS4_ACCEL_LSB_PER_G),
             clamp_i16(self.accel_g[2] * DS4_ACCEL_LSB_PER_G),
         ];
@@ -69,15 +75,31 @@ impl ImuReading {
 /// Automatic stationary gyro zero-bias estimator.
 ///
 /// Switch controllers often have a static resting gyro offset of 5-40 LSB
-/// (~0.3-2.8 deg/s). Whenever the controller sits still for ~0.5 s, this
+/// (~0.3-2.8 deg/s). Whenever the controller sits still for long enough, this
 /// tracks and subtracts the DC bias so aiming cursors do not drift.
 #[derive(Clone, Debug, Default)]
 pub struct GyroCalibrator {
     bias: [f32; 3],
     has_bias: bool,
-    last_raw: Option<[i16; 3]>,
-    still_count: u32,
-    still_sum: [f64; 3],
+    last_sample_at: Option<Instant>,
+    still: Option<StillWindow>,
+}
+
+#[derive(Clone, Debug)]
+struct StillWindow {
+    start: Instant,
+    gyro: [f32; 3],
+    gravity: [f32; 3],
+    sum: [f32; 3],
+    count: u32,
+}
+
+fn magnitude_squared(vector: [f32; 3]) -> f32 {
+    vector.iter().map(|axis| axis * axis).sum()
+}
+
+fn difference(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|axis| left[axis] - right[axis])
 }
 
 impl GyroCalibrator {
@@ -86,19 +108,29 @@ impl GyroCalibrator {
     }
 
     /// Process a raw Switch `ImuSample` and return a calibrated `ImuReading`.
-    pub fn process(&mut self, kind: ControllerKind, sample: ImuSample) -> ImuReading {
-        self.update_bias(sample.gyro);
-        let raw_gyro = [
-            f32::from(sample.gyro[0]) - self.bias[0],
-            f32::from(sample.gyro[1]) - self.bias[1],
-            f32::from(sample.gyro[2]) - self.bias[2],
-        ];
-        let raw_accel = [
-            f32::from(sample.accel[0]),
-            f32::from(sample.accel[1]),
-            f32::from(sample.accel[2]),
-        ];
-        convert_switch_imu(kind, raw_accel, raw_gyro)
+    pub fn process(
+        &mut self,
+        kind: ControllerKind,
+        sample: ImuSample,
+        now: Instant,
+    ) -> Option<ImuReading> {
+        if now.duration_since(sample.received_at) >= MAX_SAMPLE_AGE {
+            self.still = None;
+            return None;
+        }
+        let raw_gyro = sample.gyro.map(f32::from);
+        let raw_accel = sample.accel.map(f32::from);
+        self.update_bias(sample.received_at, raw_gyro, raw_accel);
+        let mut reading = convert_switch_imu(kind, raw_accel, difference(raw_gyro, self.bias));
+        let speed = magnitude_squared(reading.gyro_dps).sqrt();
+        // A radial dead zone preserves the direction of deliberate rotation.
+        let scale = if speed <= GYRO_DEADZONE_DPS {
+            0.0
+        } else {
+            (speed - GYRO_DEADZONE_DPS) / speed
+        };
+        reading.gyro_dps = reading.gyro_dps.map(|axis| axis * scale);
+        Some(reading)
     }
 
     /// Current estimated raw gyro bias in LSB.
@@ -107,42 +139,68 @@ impl GyroCalibrator {
         self.bias
     }
 
-    fn update_bias(&mut self, raw: [i16; 3]) {
-        let is_still = match self.last_raw {
-            Some(prev) => (0..3).all(|i| (i32::from(raw[i]) - i32::from(prev[i])).abs() <= STILL_DELTA_LSB),
-            None => true,
-        };
-        self.last_raw = Some(raw);
+    fn update_bias(&mut self, at: Instant, gyro: [f32; 3], accel: [f32; 3]) {
+        if let Some(previous) = self.last_sample_at {
+            if at <= previous {
+                return;
+            }
+            if at.duration_since(previous) >= MAX_SAMPLE_AGE {
+                self.still = None;
+            }
+        }
+        self.last_sample_at = Some(at);
 
-        if !is_still {
-            self.still_count = 0;
-            self.still_sum = [0.0; 3];
+        let gravity = accel.map(|axis| axis / SWITCH_ACCEL_LSB_PER_G);
+        let residual = difference(gyro, self.bias).map(|axis| axis * SWITCH_GYRO_DPS_PER_LSB);
+        let limit = if self.has_bias {
+            STILL_GYRO_SPREAD_DPS
+        } else {
+            INITIAL_BIAS_LIMIT_DPS
+        };
+        if !(0.8_f32.powi(2)..=1.2_f32.powi(2)).contains(&magnitude_squared(gravity))
+            || magnitude_squared(residual) > limit * limit
+        {
+            self.still = None;
             return;
         }
 
-        self.still_count = self.still_count.saturating_add(1);
-        for i in 0..3 {
-            self.still_sum[i] += f64::from(raw[i]);
+        let gyro_spread = STILL_GYRO_SPREAD_DPS / SWITCH_GYRO_DPS_PER_LSB;
+        if self.still.as_ref().is_some_and(|window| {
+            magnitude_squared(difference(gyro, window.gyro)) > gyro_spread * gyro_spread
+                || magnitude_squared(difference(gravity, window.gravity))
+                    > STILL_ACCEL_SPREAD_G.powi(2)
+        }) {
+            self.still = None;
         }
+        let window = self.still.get_or_insert(StillWindow {
+            start: at,
+            gyro,
+            gravity,
+            sum: [0.0; 3],
+            count: 0,
+        });
+        window.count += 1;
+        for (sum, value) in window.sum.iter_mut().zip(gyro) {
+            *sum += value;
+        }
+        if at.duration_since(window.start) < STILL_WINDOW || window.count < MIN_STILL_SAMPLES {
+            return;
+        }
+        let mean = window.sum.map(|sum| sum / window.count as f32);
+        self.still = None;
 
-        if self.still_count >= STILL_WINDOW_SAMPLES {
-            let n = f64::from(self.still_count);
-            let mean = [
-                (self.still_sum[0] / n) as f32,
-                (self.still_sum[1] / n) as f32,
-                (self.still_sum[2] / n) as f32,
-            ];
-            if self.has_bias {
-                // Gently blend new stationary window to track thermal drift without jumps.
-                for i in 0..3 {
-                    self.bias[i] = self.bias[i] * 0.75 + mean[i] * 0.25;
+        if !self.has_bias {
+            self.bias = mean;
+            self.has_bias = true;
+        } else {
+            // After calibration, follow gradual drift without absorbing slow aim.
+            let change = difference(mean, self.bias);
+            let limit = MAX_BIAS_CHANGE_DPS / SWITCH_GYRO_DPS_PER_LSB;
+            if magnitude_squared(change) <= limit * limit {
+                for (bias, change) in self.bias.iter_mut().zip(change) {
+                    *bias += 0.25 * change;
                 }
-            } else {
-                self.bias = mean;
-                self.has_bias = true;
             }
-            self.still_count = 0;
-            self.still_sum = [0.0; 3];
         }
     }
 }
@@ -170,7 +228,7 @@ pub fn convert_switch_imu(
         }
     };
 
-    // Map aligned Switch frame (X=forward, Y=left, Z=up) -> DS4 frame (X=left, Y=up, Z=back)
+    // Map the Switch sensor axes to JoyPair's aligned controller axes.
     let accel_g = [
         sy / SWITCH_ACCEL_LSB_PER_G,
         sz / SWITCH_ACCEL_LSB_PER_G,
@@ -188,6 +246,13 @@ pub fn convert_switch_imu(
 mod tests {
     use super::*;
 
+    fn learn_rest_bias(calibrator: &mut GyroCalibrator, sample: &mut ImuSample) {
+        for _ in 0..51 {
+            sample.received_at += Duration::from_millis(16);
+            calibrator.process(ControllerKind::JoyConLeft, *sample, sample.received_at);
+        }
+    }
+
     #[test]
     fn flat_controllers_report_one_g_upward_on_y() {
         // Joy-Con (L) flat on table: +Z reads +4096
@@ -204,33 +269,110 @@ mod tests {
     }
 
     #[test]
+    fn ds4_uses_the_same_pitch_sign_as_native_sdl_switch_input() {
+        for (kind, sensor_y) in [
+            (ControllerKind::JoyConLeft, 1000.0),
+            (ControllerKind::JoyConRight, -1000.0),
+            (ControllerKind::ProController, 1000.0),
+        ] {
+            let motion = convert_switch_imu(kind, [0.0, sensor_y, 0.0], [0.0, sensor_y, 0.0]);
+            let (gyro, accel) = motion.to_ds4_raw();
+            assert_eq!(gyro, [-1120, 0, 0]);
+            assert_eq!(accel, [-2000, 0, 0]);
+        }
+    }
+
+    #[test]
     fn calibrator_removes_static_gyro_bias() {
         let mut cal = GyroCalibrator::new();
-        let sample = ImuSample {
+        let mut sample = ImuSample {
             accel: [0, 0, 4096],
             gyro: [20, -15, 30],
+            ..ImuSample::default()
         };
-        for _ in 0..STILL_WINDOW_SAMPLES {
-            cal.process(ControllerKind::JoyConLeft, sample);
-        }
+        learn_rest_bias(&mut cal, &mut sample);
         assert!((cal.bias()[0] - 20.0).abs() < 0.01);
         assert!((cal.bias()[1] - (-15.0)).abs() < 0.01);
         assert!((cal.bias()[2] - 30.0).abs() < 0.01);
 
-        let reading = cal.process(ControllerKind::JoyConLeft, sample);
+        let reading = cal
+            .process(ControllerKind::JoyConLeft, sample, sample.received_at)
+            .unwrap();
         assert!(reading.gyro_dps.iter().all(|v| v.abs() < 1e-3));
     }
 
     #[test]
     fn calibrator_ignores_moving_samples() {
         let mut cal = GyroCalibrator::new();
-        for i in 0..40 {
-            let sample = ImuSample {
-                accel: [0, 0, 4096],
-                gyro: [(i * 200) as i16, 0, 0],
-            };
-            cal.process(ControllerKind::ProController, sample);
+        let mut sample = ImuSample {
+            accel: [0, 0, 4096],
+            gyro: [1000, 0, 0],
+            ..ImuSample::default()
+        };
+        learn_rest_bias(&mut cal, &mut sample);
+        assert_eq!(cal.bias(), [0.0; 3]);
+    }
+
+    #[test]
+    fn calibrated_gyro_does_not_learn_a_slow_steady_turn() {
+        let mut cal = GyroCalibrator::new();
+        let mut sample = ImuSample {
+            accel: [0, 0, 4096],
+            gyro: [20, 0, 0],
+            ..ImuSample::default()
+        };
+        learn_rest_bias(&mut cal, &mut sample);
+        let baseline = cal.bias();
+
+        sample.gyro[0] += 11; // about 0.77 degrees per second, with no change in gravity
+        learn_rest_bias(&mut cal, &mut sample);
+        assert_eq!(cal.bias(), baseline);
+        let reading = cal
+            .process(ControllerKind::JoyConLeft, sample, sample.received_at)
+            .unwrap();
+        assert!(reading.gyro_dps[2] < -0.5);
+    }
+
+    #[test]
+    fn repeated_sample_cannot_calibrate_and_stale_rotation_is_cleared() {
+        let mut cal = GyroCalibrator::new();
+        let sample = ImuSample {
+            accel: [0, 0, 4096],
+            gyro: [20, 0, 0],
+            ..ImuSample::default()
+        };
+        for _ in 0..100 {
+            cal.process(ControllerKind::JoyConLeft, sample, sample.received_at);
         }
-        assert_eq!(cal.bias(), [0.0, 0.0, 0.0]);
+        assert!(!cal.has_bias);
+        let now = sample.received_at + MAX_SAMPLE_AGE;
+        assert!(
+            cal.process(ControllerKind::JoyConLeft, sample, now)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn gyro_deadzone_clears_small_residuals_and_preserves_motion_direction() {
+        let mut cal = GyroCalibrator::new();
+        let kind = ControllerKind::JoyConLeft;
+        let mut sample = ImuSample {
+            accel: [0, 0, 4096],
+            gyro: [20, -15, 30],
+            ..ImuSample::default()
+        };
+        learn_rest_bias(&mut cal, &mut sample);
+
+        sample.gyro = [20, -13, 31];
+        sample.received_at += Duration::from_millis(16);
+        let resting = cal.process(kind, sample, sample.received_at).unwrap();
+        assert_eq!(resting.gyro_dps, [0.0; 3]);
+        assert_eq!(resting.accel_g, [0.0, 1.0, 0.0]);
+
+        sample.gyro = [20, 85, 80];
+        sample.received_at += Duration::from_millis(16);
+        let moving = cal.process(kind, sample, sample.received_at).unwrap();
+        assert!(moving.gyro_dps[0] > 6.5);
+        assert!((moving.gyro_dps[0] - 2.0 * moving.gyro_dps[1]).abs() < 1e-5);
     }
 }

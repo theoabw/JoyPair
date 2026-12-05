@@ -13,7 +13,7 @@ use std::{
 
 use crate::input::{
     Buttons, ControllerInput, ControllerKind, GamepadOutput, InputSettings, Link, Stick,
-    VirtualGamepadSink, apply_parsed_report, encode_hd_rumble,
+    RumbleMotors, VirtualGamepadSink, apply_parsed_report, encode_hd_rumble,
 };
 
 use super::{
@@ -22,6 +22,38 @@ use super::{
 };
 
 const MAX_LOG_LINES: usize = 32;
+// Full input reports normally arrive around 60 Hz. Allow short radio gaps
+// while releasing stale controls sooner than the Bluetooth link timeout.
+const INPUT_REPORT_TIMEOUT: Duration = Duration::from_millis(250);
+const RUMBLE_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+fn release_stale_inputs(
+    last_reports: &mut HashMap<BdAddr, Instant>,
+    live: &mut BTreeMap<BdAddr, ControllerInput>,
+    now: Instant,
+    logs: &mut Vec<String>,
+) -> bool {
+    let mut released = false;
+    last_reports.retain(|addr, last_report| {
+        if now.duration_since(*last_report) < INPUT_REPORT_TIMEOUT {
+            return true;
+        }
+        if let Some(input) = live.get_mut(addr) {
+            input.buttons = Buttons::default();
+            input.left_stick = Stick::default();
+            input.right_stick = Stick::default();
+            input.imu = None;
+            logs.push(format!(
+                "Released {} ({addr}) input after {} ms without a report.",
+                input.kind.label(),
+                INPUT_REPORT_TIMEOUT.as_millis(),
+            ));
+            released = true;
+        }
+        false
+    });
+    released
+}
 
 /// Summary of a controller stored in the active adapter's DPAPI/`0600` `KeyStore`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,11 +309,53 @@ struct ActiveSession {
     pairing_mode: bool,
     pairing_deadline: Option<Instant>,
     live: BTreeMap<BdAddr, ControllerInput>,
+    last_reports: HashMap<BdAddr, Instant>,
+    pending_rumble: BTreeMap<BdAddr, RumbleMotors>,
+    rumble_retry_at: Instant,
     reconnect_ms: HashMap<BdAddr, u32>,
     #[cfg(target_os = "linux")]
     new_bonds: std::collections::HashSet<BdAddr>,
     #[cfg(target_os = "linux")]
     hid_connections: std::collections::HashSet<BdAddr>,
+}
+
+impl ActiveSession {
+    fn sync_rumble(&mut self, updates: Vec<(String, RumbleMotors)>) {
+        for (key, motors) in updates {
+            if let Some(addr) = key.strip_prefix("direct-hci:").and_then(BdAddr::parse)
+                && self.live.contains_key(&addr)
+            {
+                self.pending_rumble.insert(addr, motors);
+            }
+        }
+        if Instant::now() < self.rumble_retry_at {
+            return;
+        }
+        // Rumble shares the adapter's ACL output pipe. Keep only the newest
+        // motor state for each controller, and prioritize input during stalls.
+        while let Some((&addr, &motors)) = self.pending_rumble.iter().find(|(addr, _)| {
+            self.last_reports
+                .get(addr)
+                .is_some_and(|last_report| last_report.elapsed() < INPUT_REPORT_TIMEOUT)
+        }) {
+            tracing::debug!(
+                addr = %addr,
+                large = motors.large,
+                small = motors.small,
+                "Sending Direct HCI rumble"
+            );
+            if let Err(err) = self.host.send_rumble(
+                self.transport.as_mut(),
+                addr,
+                encode_hd_rumble(motors),
+            ) {
+                self.rumble_retry_at = Instant::now() + RUMBLE_RETRY_DELAY;
+                tracing::warn!(addr = %addr, error = %err, "Direct HCI rumble send failed");
+                break;
+            }
+            self.pending_rumble.remove(&addr);
+        }
+    }
 }
 
 struct WorkerState {
@@ -424,6 +498,9 @@ impl WorkerState {
             pairing_mode,
             pairing_deadline: None,
             live: BTreeMap::new(),
+            last_reports: HashMap::new(),
+            pending_rumble: BTreeMap::new(),
+            rumble_retry_at: Instant::now(),
             reconnect_ms: HashMap::new(),
             #[cfg(target_os = "linux")]
             new_bonds: Default::default(),
@@ -491,28 +568,8 @@ impl WorkerState {
         };
         self.virtual_pads.sync(enable, &effective, &controllers);
         let rumble_updates = self.virtual_pads.take_rumble_updates();
-        if !rumble_updates.is_empty()
-            && let Some(session) = self.active.as_mut()
-        {
-            for (key, motors) in rumble_updates {
-                if let Some(addr_str) = key.strip_prefix("direct-hci:")
-                    && let Some(addr) = BdAddr::parse(addr_str)
-                {
-                    tracing::debug!(
-                        addr = %addr,
-                        large = motors.large,
-                        small = motors.small,
-                        "Sending Direct HCI rumble"
-                    );
-                    if let Err(err) = session.host.send_rumble(
-                        session.transport.as_mut(),
-                        addr,
-                        encode_hd_rumble(motors),
-                    ) {
-                        tracing::warn!(addr = %addr, error = %err, "Direct HCI rumble send failed");
-                    }
-                }
-            }
+        if let Some(session) = self.active.as_mut() {
+            session.sync_rumble(rumble_updates);
         }
         let raw_outputs = self.virtual_pads.take_raw_hid_outputs();
         if !raw_outputs.is_empty()
@@ -934,13 +991,8 @@ impl WorkerState {
         }
 
         let events: Vec<DirectHciEvent> = session.host.drain_events().collect();
-        if events.is_empty() {
-            if self.settings.virtual_gamepad || self.settings.dsu_server {
-                self.sync_virtual_pads();
-            }
-            return timer_changed;
-        }
-
+        let received_events = !events.is_empty();
+        let now = Instant::now();
         let mut logs_to_push = Vec::new();
         let mut new_notice = None;
         let mut pads_dirty = false;
@@ -1017,9 +1069,12 @@ impl WorkerState {
                 DirectHciEvent::ControllerDisconnected { addr, reason } => {
                     #[cfg(target_os = "linux")]
                     session.hid_connections.remove(&addr);
-                    session.live.remove(&addr);
+                    session.last_reports.remove(&addr);
+                    session.pending_rumble.remove(&addr);
+                    let controller = session.live.remove(&addr);
+                    let label = controller.map_or("Controller", |input| input.kind.label());
                     logs_to_push.push(format!(
-                        "Controller {addr} disconnected (reason 0x{reason:02X})."
+                        "{label} ({addr}) disconnected (reason 0x{reason:02X})."
                     ));
                     pads_dirty = true;
                 }
@@ -1040,6 +1095,7 @@ impl WorkerState {
                         });
                     entry.kind = kind;
                     apply_parsed_report(entry, report);
+                    session.last_reports.insert(addr, now);
                     pads_dirty = true;
                 }
                 DirectHciEvent::RawHidReport { addr, kind, report } => {
@@ -1071,6 +1127,13 @@ impl WorkerState {
             }
         }
 
+        let released_input = release_stale_inputs(
+            &mut session.last_reports,
+            &mut session.live,
+            now,
+            &mut logs_to_push,
+        );
+
         if let Some(notice) = new_notice {
             self.notice = Some(notice);
         }
@@ -1092,10 +1155,10 @@ impl WorkerState {
                 );
             }
         }
-        if pads_dirty || self.settings.dsu_server || self.settings.virtual_gamepad {
+        if pads_dirty || released_input || self.settings.dsu_server || self.settings.virtual_gamepad {
             self.sync_virtual_pads();
         }
-        true
+        received_events || released_input || timer_changed
     }
 
     fn build_snapshot(&self) -> DirectHciSnapshot {
@@ -1286,6 +1349,51 @@ fn publish(shared: &Arc<Mutex<DirectHciSnapshot>>, snapshot: DirectHciSnapshot) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_controller_releases_its_controls_while_the_other_keeps_reporting() {
+        let left = BdAddr::parse("02:AA:BB:CC:DD:01").unwrap();
+        let right = BdAddr::parse("02:AA:BB:CC:DD:02").unwrap();
+        let started = Instant::now();
+        let mut last_reports = HashMap::from([
+            (left, started),
+            (right, started + Duration::from_millis(100)),
+        ]);
+        let controller = |addr, kind| ControllerInput {
+            key: format!("direct-hci:{addr}"),
+            kind,
+            link: Link::Bluetooth,
+            battery: 6,
+            charging: true,
+            buttons: Buttons { zl: true, ..Buttons::default() },
+            left_stick: Stick::from_raw(500, 2048),
+            right_stick: Stick::from_raw(3000, 2048),
+            imu: Some(crate::input::ImuSample::default()),
+        };
+        let mut live = BTreeMap::from([
+            (left, controller(left, ControllerKind::JoyConLeft)),
+            (right, controller(right, ControllerKind::JoyConRight)),
+        ]);
+        let mut logs = Vec::new();
+        let deadline = started + INPUT_REPORT_TIMEOUT;
+        assert!(!release_stale_inputs(
+            &mut last_reports,
+            &mut live,
+            deadline - Duration::from_millis(1),
+            &mut logs,
+        ));
+        assert!(release_stale_inputs(&mut last_reports, &mut live, deadline, &mut logs));
+        assert_eq!(live[&left].buttons, Buttons::default());
+        assert_eq!(live[&left].left_stick, Stick::default());
+        assert_eq!(live[&left].right_stick, Stick::default());
+        assert_eq!(live[&left].imu, None);
+        assert_eq!(live[&left].battery, 6);
+        assert!(live[&left].charging);
+        assert!(live[&right].buttons.zl);
+        assert_ne!(live[&right].right_stick, Stick::default());
+        assert!(!release_stale_inputs(&mut last_reports, &mut live, deadline, &mut logs));
+        assert_eq!(logs.len(), 1);
+    }
 
     #[test]
     fn initial_snapshot_reflects_platform_and_settings() {

@@ -488,7 +488,8 @@ pub(crate) struct VirtualPads {
     connect_error: Option<String>,
     targets: HashMap<String, VirtualTarget>,
     labels: HashMap<String, String>,
-    states: HashMap<String, GamepadState>,
+    // Buttons and axes, motion present, and touchpad click in the last report.
+    states: HashMap<String, (GamepadState, bool, bool)>,
     calibrators: HashMap<String, GyroCalibrator>,
     last_rumble: HashMap<String, (RumbleMotors, Instant)>,
     rumble_queue: Vec<(String, RumbleMotors)>,
@@ -597,11 +598,13 @@ impl VirtualPads {
             .retain(|key, _| active_keys.contains(key.as_str()));
 
         let mut imu_readings: HashMap<String, ImuReading> = HashMap::new();
+        let sample_time = Instant::now();
         for controller in controllers {
             if let Some(sample) = controller.imu {
                 let cal = self.calibrators.entry(controller.key.clone()).or_default();
-                let reading = cal.process(controller.kind, sample);
-                imu_readings.insert(controller.key.clone(), reading);
+                if let Some(reading) = cal.process(controller.kind, sample, sample_time) {
+                    imu_readings.insert(controller.key.clone(), reading);
+                }
             }
         }
 
@@ -694,10 +697,11 @@ impl VirtualPads {
             let rumble = target.poll_rumble();
             match target {
                 VirtualTarget::Xbox360(x360) => {
-                    if self.states.get(&out.target_key) != Some(&out.state) {
+                    let state = (out.state, false, false);
+                    if self.states.get(&out.target_key) != Some(&state) {
                         match x360.update(&out.state) {
                             Ok(()) => {
-                                self.states.insert(out.target_key.clone(), out.state);
+                                self.states.insert(out.target_key.clone(), state);
                             }
                             Err(259 | 31 | 55 | 1167) => {}
                             Err(code) => {
@@ -711,7 +715,8 @@ impl VirtualPads {
                 VirtualTarget::DualShock4(ds4) => {
                     // Always submit DS4 frames when IMU is present so Steam/SDL gets
                     // smooth continuous gyro updates with a monotonic timestamp.
-                    if out.imu.is_some() || self.states.get(&out.target_key) != Some(&out.state) {
+                    let state = (out.state, out.imu.is_some(), out.capture);
+                    if out.imu.is_some() || self.states.get(&out.target_key) != Some(&state) {
                         let frame = Ds4Frame {
                             gamepad: out.state,
                             touchpad_click: out.capture,
@@ -722,7 +727,7 @@ impl VirtualPads {
                         };
                         match ds4.update_ex(&frame) {
                             Ok(()) => {
-                                self.states.insert(out.target_key.clone(), out.state);
+                                self.states.insert(out.target_key.clone(), state);
                             }
                             Err(259 | 31 | 55 | 1167) => {}
                             Err(code) => {
