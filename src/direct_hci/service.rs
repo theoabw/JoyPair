@@ -13,7 +13,7 @@ use std::{
 
 use crate::input::{
     Buttons, ControllerInput, ControllerKind, GamepadOutput, InputSettings, Link, Stick,
-    VirtualGamepadSink, apply_parsed_report,
+    VirtualGamepadSink, apply_parsed_report, encode_hd_rumble,
 };
 
 use super::{
@@ -416,6 +416,22 @@ impl WorkerState {
             ..self.settings
         };
         self.virtual_pads.sync(enable, &effective, &controllers);
+        let rumble_updates = self.virtual_pads.take_rumble_updates();
+        if !rumble_updates.is_empty()
+            && let Some(session) = self.active.as_mut()
+        {
+            for (key, motors) in rumble_updates {
+                if let Some(addr_str) = key.strip_prefix("direct-hci:")
+                    && let Some(addr) = BdAddr::parse(addr_str)
+                {
+                    let _ = session.host.send_rumble(
+                        session.transport.as_mut(),
+                        addr,
+                        encode_hd_rumble(motors),
+                    );
+                }
+            }
+        }
     }
 
     fn handle_command(&mut self, cmd: DirectHciCommand) {
@@ -793,7 +809,7 @@ impl WorkerState {
         for line in logs_to_push {
             self.push_log(line);
         }
-        if pads_dirty || self.settings.dsu_server {
+        if pads_dirty || self.settings.dsu_server || self.settings.virtual_gamepad {
             self.sync_virtual_pads();
         }
         true

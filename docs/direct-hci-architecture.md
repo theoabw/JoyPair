@@ -162,4 +162,4 @@ Here are the options weighed before choosing the current design:
 - **Not yet done:**
   - Native Linux live testing and `/dev/uhid` (or `uinput`) virtual controller output.
   - Cold-boot Windows `DriverStore` firmware loaders for Intel (`0x8087`), Broadcom (`0x0A5C`), and MediaTek (`0x0E8D`).
-  - HD rumble, SPI stick calibration, and custom key remapping.
+  - Switch-specific HD Rumble haptic textures (standard 2-motor rumble passthrough is implemented), SPI stick calibration, and custom key remapping.

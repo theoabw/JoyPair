@@ -185,6 +185,18 @@ pub fn build_joycon_subcommand(packet_num: u8, subcmd: u8, args: &[u8]) -> Vec<u
     out
 }
 
+/// Build an 11-byte L2CAP HID Interrupt payload for a Nintendo Switch
+/// `OUTPUT 0x10` rumble-only report: `0xA2` (BT HID DATA|OUTPUT) + `0x10` +
+/// `packet_num` + 8-byte HD Rumble payload.
+pub fn build_joycon_rumble(packet_num: u8, rumble: [u8; 8]) -> [u8; 11] {
+    let mut out = [0u8; 11];
+    out[0] = 0xA2;
+    out[1] = 0x10;
+    out[2] = packet_num & 0x0F;
+    out[3..11].copy_from_slice(&rumble);
+    out
+}
+
 /// Parsed Joy-Con HID Interrupt payload (`0xA1 <report_id> ...`).
 #[derive(Clone, Debug)]
 pub enum JoyConHidPacket {

@@ -13,6 +13,8 @@ pub mod imu;
 mod mapping;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod protocol;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod rumble;
 #[cfg(windows)]
 mod windows;
 
@@ -25,6 +27,7 @@ pub use mapping::GamepadState;
 pub use protocol::{
     Buttons, ControllerKind, ImuSample, Link, ParsedReport, Stick, parse_standard_report,
 };
+pub use rumble::{RumbleMotors, encode_hd_rumble};
 
 use crate::config::{Config, VirtualGamepadKind};
 
@@ -275,6 +278,17 @@ impl VirtualGamepadSink {
         #[cfg(not(windows))]
         {
             None
+        }
+    }
+
+    pub fn take_rumble_updates(&mut self) -> Vec<(String, RumbleMotors)> {
+        #[cfg(windows)]
+        {
+            self.inner.take_rumble_updates()
+        }
+        #[cfg(not(windows))]
+        {
+            Vec::new()
         }
     }
 
