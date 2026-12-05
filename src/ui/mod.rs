@@ -7,12 +7,26 @@ mod theme;
 #[cfg(windows)]
 mod tray;
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, Div, FontWeight, IntoElement, Render, Task,
-    Timer, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, rgba, size,
+    AnyElement, App, Application, Bounds, Context, Div, FontWeight, Image, ImageFormat,
+    IntoElement, Render, Task, Timer, Window, WindowBounds, WindowOptions, div, img, prelude::*,
+    px, rgb, rgba, size,
 };
+
+const APP_LOGO_PNG: &[u8] = include_bytes!("../../resources/joypair.png");
+
+fn app_logo_image() -> Arc<Image> {
+    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
+    LOGO.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, APP_LOGO_PNG.to_vec())))
+        .clone()
+}
 
 use crate::bluetooth::{
     AdapterState, BluetoothService, Command, Device, Event, HidStatus, Side, Snapshot,
@@ -822,16 +836,10 @@ impl PairingApp {
                     .border_b_1()
                     .border_color(rgb(theme::BORDER))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(36.0))
+                        img(app_logo_image())
+                            .size(px(38.0))
                             .rounded_lg()
-                            .bg(rgb(theme::ACCENT))
-                            .text_color(rgb(theme::WHITE))
-                            .font_weight(FontWeight::BOLD)
-                            .child("JP"),
+                            .flex_shrink_0(),
                     )
                     .child(
                         div()
