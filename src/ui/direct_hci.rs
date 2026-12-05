@@ -996,7 +996,7 @@ impl PairingApp {
                         div()
                             .text_xs()
                             .text_color(rgb(theme::palette().subtle))
-                            .child("Xbox 360 works with every XInput game. DualShock 4 (Gyro) passes 6-axis motion natively to Steam Input, Dolphin, Cemu, and Ryujinx."),
+                            .child("Xbox 360 (default) works with every XInput game. DualShock 4 (Gyro) emulates a PS4 controller so Steam Input and emulators receive 6-axis gyro (games will show PlayStation prompts)."),
                     ),
             )
             .child(theme::toggle(
