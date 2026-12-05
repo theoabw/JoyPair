@@ -208,18 +208,23 @@ pub(crate) mod win {
                 SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
                 SetupDiGetDeviceInterfaceDetailW,
             },
-            Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE},
+            Foundation::{
+                CloseHandle, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GetLastError, HANDLE,
+                INVALID_HANDLE_VALUE,
+            },
             Storage::FileSystem::{
                 CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
                 FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
             },
             System::{
-                IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED},
+                IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED},
                 Threading::CreateEventW,
             },
         },
         core::{GUID, PCWSTR},
     };
+
+    use crate::input::{mapping::GamepadState, rumble::RumbleMotors};
 
     use super::{DS4_SUBMIT_REPORT_EX_SIZE, Ds4Frame, encode_ds4_submit_report_ex};
 
@@ -233,9 +238,15 @@ pub(crate) mod win {
     const IOCTL_PLUGIN_TARGET: u32 = 0x2AA004;
     const IOCTL_UNPLUG_TARGET: u32 = 0x2AA008;
     const IOCTL_WAIT_DEVICE_READY: u32 = 0x2AA010;
+    const IOCTL_XUSB_REQUEST_NOTIFICATION: u32 = 0x2AE804;
+    const IOCTL_XUSB_SUBMIT_REPORT: u32 = 0x2AA808;
     const IOCTL_DS4_SUBMIT_REPORT: u32 = 0x2AA80C;
+    const IOCTL_DS4_REQUEST_NOTIFICATION: u32 = 0x2AA810;
 
+    const TARGET_TYPE_XBOX360_WIRED: i32 = 0;
     const TARGET_TYPE_DUALSHOCK4_WIRED: i32 = 2;
+    const XBOX_VID: u16 = 0x045E;
+    const XBOX_PID: u16 = 0x028E;
     const SONY_VID: u16 = 0x054C;
     const DS4_PID: u16 = 0x05C4;
 
@@ -254,60 +265,230 @@ pub(crate) mod win {
         serial_no: u32,
     }
 
+    #[repr(C)]
+    struct XUsbSubmitReport {
+        size: u32,
+        serial_no: u32,
+        buttons: u16,
+        left_trigger: u8,
+        right_trigger: u8,
+        thumb_lx: i16,
+        thumb_ly: i16,
+        thumb_rx: i16,
+        thumb_ry: i16,
+    }
+
+    #[repr(C)]
+    struct XUsbRequestNotification {
+        size: u32,
+        serial_no: u32,
+        large_motor: u8,
+        small_motor: u8,
+        led_number: u8,
+        _pad: u8,
+    }
+
+    #[repr(C)]
+    struct Ds4RequestNotification {
+        size: u32,
+        serial_no: u32,
+        large_motor: u8,
+        small_motor: u8,
+        lightbar_r: u8,
+        lightbar_g: u8,
+        lightbar_b: u8,
+        _pad: [u8; 3],
+    }
+
+    /// A plugged-in virtual Xbox 360 controller speaking directly to ViGEmBus,
+    /// with non-blocking overlapped rumble notifications.
+    pub(crate) struct X360Target {
+        device: HANDLE,
+        event: HANDLE,
+        notify_event: HANDLE,
+        serial_no: u32,
+        notify_overlapped: Box<OVERLAPPED>,
+        notify_buf: Box<XUsbRequestNotification>,
+        notify_pending: bool,
+        rumble: RumbleMotors,
+    }
+
+    impl X360Target {
+        pub(crate) fn connect_and_plugin() -> Result<Self, String> {
+            let (device, event, notify_event, serial_no) =
+                plugin_target(TARGET_TYPE_XBOX360_WIRED, XBOX_VID, XBOX_PID, "Xbox 360")?;
+            let mut target = Self {
+                device,
+                event,
+                notify_event,
+                serial_no,
+                notify_overlapped: Box::new(OVERLAPPED::default()),
+                notify_buf: Box::new(XUsbRequestNotification {
+                    size: mem::size_of::<XUsbRequestNotification>() as u32,
+                    serial_no,
+                    large_motor: 0,
+                    small_motor: 0,
+                    led_number: 0,
+                    _pad: 0,
+                }),
+                notify_pending: false,
+                rumble: RumbleMotors::OFF,
+            };
+            target.arm_notify();
+            Ok(target)
+        }
+
+        pub(crate) fn update(&mut self, state: &GamepadState) -> Result<(), u32> {
+            let mut report = XUsbSubmitReport {
+                size: mem::size_of::<XUsbSubmitReport>() as u32,
+                serial_no: self.serial_no,
+                buttons: state.buttons,
+                left_trigger: state.left_trigger,
+                right_trigger: state.right_trigger,
+                thumb_lx: state.thumb_lx,
+                thumb_ly: state.thumb_ly,
+                thumb_rx: state.thumb_rx,
+                thumb_ry: state.thumb_ry,
+            };
+            ioctl_in(self.device, self.event, IOCTL_XUSB_SUBMIT_REPORT, &mut report)
+        }
+
+        /// Non-blocking poll for ViGEmBus rumble notifications.
+        pub(crate) fn poll_rumble(&mut self) -> RumbleMotors {
+            for _ in 0..4 {
+                if !self.notify_pending {
+                    self.arm_notify();
+                    break;
+                }
+                let mut transferred = 0u32;
+                let done = unsafe {
+                    GetOverlappedResult(
+                        self.device,
+                        &*self.notify_overlapped,
+                        &mut transferred,
+                        false,
+                    )
+                };
+                match done {
+                    Ok(()) => {
+                        self.notify_pending = false;
+                        self.rumble = RumbleMotors {
+                            large: self.notify_buf.large_motor,
+                            small: self.notify_buf.small_motor,
+                        };
+                        tracing::debug!(
+                            transferred,
+                            large = self.notify_buf.large_motor,
+                            small = self.notify_buf.small_motor,
+                            led = self.notify_buf.led_number,
+                            "ViGEmBus X360 notify"
+                        );
+                        self.arm_notify();
+                    }
+                    Err(_) => {
+                        let err = unsafe { GetLastError() };
+                        if err != ERROR_IO_INCOMPLETE {
+                            tracing::warn!(error = err.0, "ViGEmBus X360 poll_rumble failed");
+                            self.notify_pending = false;
+                        }
+                        break;
+                    }
+                }
+            }
+            self.rumble
+        }
+
+        fn arm_notify(&mut self) {
+            self.notify_buf.size = mem::size_of::<XUsbRequestNotification>() as u32;
+            self.notify_buf.serial_no = self.serial_no;
+            self.notify_buf.large_motor = 0;
+            self.notify_buf.small_motor = 0;
+            *self.notify_overlapped = OVERLAPPED::default();
+            self.notify_overlapped.hEvent = self.notify_event;
+            let buf_ptr = (&mut *self.notify_buf as *mut XUsbRequestNotification).cast::<c_void>();
+            let size = mem::size_of::<XUsbRequestNotification>() as u32;
+            let res = unsafe {
+                DeviceIoControl(
+                    self.device,
+                    IOCTL_XUSB_REQUEST_NOTIFICATION,
+                    Some(buf_ptr),
+                    size,
+                    Some(buf_ptr),
+                    size,
+                    None,
+                    Some(&mut *self.notify_overlapped),
+                )
+            };
+            if res.is_ok() {
+                self.rumble = RumbleMotors {
+                    large: self.notify_buf.large_motor,
+                    small: self.notify_buf.small_motor,
+                };
+                self.notify_pending = false;
+                tracing::debug!(
+                    large = self.rumble.large,
+                    small = self.rumble.small,
+                    "ViGEmBus X360 sync notify"
+                );
+            } else {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_IO_PENDING {
+                    self.notify_pending = true;
+                } else {
+                    tracing::warn!(error = err.0, "ViGEmBus X360 arm_notify failed");
+                }
+            }
+        }
+    }
+
+    impl Drop for X360Target {
+        fn drop(&mut self) {
+            cancel_pending_io(self.device, &*self.notify_overlapped, self.notify_pending);
+            unplug_and_close(self.device, self.event, self.notify_event, self.serial_no);
+        }
+    }
+
     /// A plugged-in virtual DualShock 4 controller speaking `DS4_REPORT_EX` directly
-    /// to ViGEmBus. Unplugs automatically on drop.
+    /// to ViGEmBus, with non-blocking overlapped rumble notifications.
     pub(crate) struct Ds4Target {
         device: HANDLE,
         event: HANDLE,
+        notify_event: HANDLE,
         serial_no: u32,
+        notify_overlapped: Box<OVERLAPPED>,
+        notify_buf: Box<Ds4RequestNotification>,
+        notify_pending: bool,
+        rumble: RumbleMotors,
     }
 
     impl Ds4Target {
         pub(crate) fn connect_and_plugin() -> Result<Self, String> {
-            let device = open_vigem_bus()?;
-            let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
-                .map_err(|e| format!("Couldn't create ViGEmBus event: {e}"))?;
-
-            let mut serial_no = 0u32;
-            for candidate in 1..=128u32 {
-                let mut plugin = PluginTarget {
-                    size: mem::size_of::<PluginTarget>() as u32,
-                    serial_no: candidate,
-                    target_type: TARGET_TYPE_DUALSHOCK4_WIRED,
-                    vendor_id: SONY_VID,
-                    product_id: DS4_PID,
-                };
-                if ioctl_in(device, event, IOCTL_PLUGIN_TARGET, &mut plugin).is_ok() {
-                    serial_no = candidate;
-                    break;
-                }
-            }
-            if serial_no == 0 {
-                unsafe {
-                    let _ = CloseHandle(event);
-                    let _ = CloseHandle(device);
-                }
-                return Err("ViGEmBus had no free slot for a virtual DualShock 4 controller.".into());
-            }
-
-            let target = Self {
+            let (device, event, notify_event, serial_no) = plugin_target(
+                TARGET_TYPE_DUALSHOCK4_WIRED,
+                SONY_VID,
+                DS4_PID,
+                "DualShock 4",
+            )?;
+            let mut target = Self {
                 device,
                 event,
+                notify_event,
                 serial_no,
+                notify_overlapped: Box::new(OVERLAPPED::default()),
+                notify_buf: Box::new(Ds4RequestNotification {
+                    size: mem::size_of::<Ds4RequestNotification>() as u32,
+                    serial_no,
+                    large_motor: 0,
+                    small_motor: 0,
+                    lightbar_r: 0,
+                    lightbar_g: 0,
+                    lightbar_b: 0,
+                    _pad: [0; 3],
+                }),
+                notify_pending: false,
+                rumble: RumbleMotors::OFF,
             };
-
-            let mut wait = SerialOnly {
-                size: mem::size_of::<SerialOnly>() as u32,
-                serial_no,
-            };
-            // Pre-1.17 ViGEmBus may not support WAIT_DEVICE_READY; ignore ERROR_INVALID_FUNCTION (1).
-            if let Err(code) = ioctl_in(target.device, target.event, IOCTL_WAIT_DEVICE_READY, &mut wait)
-                && code != 1
-            {
-                return Err(format!(
-                    "Virtual DualShock 4 wasn't ready (Win32 error {code})."
-                ));
-            }
+            target.arm_notify();
             Ok(target)
         }
 
@@ -316,21 +497,187 @@ pub(crate) mod win {
                 encode_ds4_submit_report_ex(self.serial_no, frame);
             ioctl_in(self.device, self.event, IOCTL_DS4_SUBMIT_REPORT, &mut packet)
         }
+
+        /// Non-blocking poll for ViGEmBus DS4 rumble notifications.
+        pub(crate) fn poll_rumble(&mut self) -> RumbleMotors {
+            for _ in 0..4 {
+                if !self.notify_pending {
+                    self.arm_notify();
+                    break;
+                }
+                let mut transferred = 0u32;
+                let done = unsafe {
+                    GetOverlappedResult(
+                        self.device,
+                        &*self.notify_overlapped,
+                        &mut transferred,
+                        false,
+                    )
+                };
+                match done {
+                    Ok(()) => {
+                        self.notify_pending = false;
+                        self.rumble = RumbleMotors {
+                            large: self.notify_buf.large_motor,
+                            small: self.notify_buf.small_motor,
+                        };
+                        tracing::debug!(
+                            transferred,
+                            large = self.notify_buf.large_motor,
+                            small = self.notify_buf.small_motor,
+                            r = self.notify_buf.lightbar_r,
+                            g = self.notify_buf.lightbar_g,
+                            b = self.notify_buf.lightbar_b,
+                            "ViGEmBus DS4 notify"
+                        );
+                        self.arm_notify();
+                    }
+                    Err(_) => {
+                        let err = unsafe { GetLastError() };
+                        if err != ERROR_IO_INCOMPLETE {
+                            tracing::warn!(error = err.0, "ViGEmBus DS4 poll_rumble failed");
+                            self.notify_pending = false;
+                        }
+                        break;
+                    }
+                }
+            }
+            self.rumble
+        }
+
+        fn arm_notify(&mut self) {
+            self.notify_buf.size = mem::size_of::<Ds4RequestNotification>() as u32;
+            self.notify_buf.serial_no = self.serial_no;
+            self.notify_buf.large_motor = 0;
+            self.notify_buf.small_motor = 0;
+            *self.notify_overlapped = OVERLAPPED::default();
+            self.notify_overlapped.hEvent = self.notify_event;
+            let buf_ptr = (&mut *self.notify_buf as *mut Ds4RequestNotification).cast::<c_void>();
+            let size = mem::size_of::<Ds4RequestNotification>() as u32;
+            let res = unsafe {
+                DeviceIoControl(
+                    self.device,
+                    IOCTL_DS4_REQUEST_NOTIFICATION,
+                    Some(buf_ptr),
+                    size,
+                    Some(buf_ptr),
+                    size,
+                    None,
+                    Some(&mut *self.notify_overlapped),
+                )
+            };
+            if res.is_ok() {
+                self.rumble = RumbleMotors {
+                    large: self.notify_buf.large_motor,
+                    small: self.notify_buf.small_motor,
+                };
+                self.notify_pending = false;
+                tracing::debug!(
+                    large = self.rumble.large,
+                    small = self.rumble.small,
+                    "ViGEmBus DS4 sync notify"
+                );
+            } else {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_IO_PENDING {
+                    self.notify_pending = true;
+                } else {
+                    tracing::warn!(error = err.0, size, "ViGEmBus DS4 arm_notify failed");
+                }
+            }
+        }
     }
 
     impl Drop for Ds4Target {
         fn drop(&mut self) {
-            if self.serial_no != 0 {
-                let mut unplug = SerialOnly {
-                    size: mem::size_of::<SerialOnly>() as u32,
-                    serial_no: self.serial_no,
-                };
-                let _ = ioctl_in(self.device, self.event, IOCTL_UNPLUG_TARGET, &mut unplug);
+            cancel_pending_io(self.device, &*self.notify_overlapped, self.notify_pending);
+            unplug_and_close(self.device, self.event, self.notify_event, self.serial_no);
+        }
+    }
+
+    fn plugin_target(
+        target_type: i32,
+        vendor_id: u16,
+        product_id: u16,
+        label: &str,
+    ) -> Result<(HANDLE, HANDLE, HANDLE, u32), String> {
+        let device = open_vigem_bus()?;
+        let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+            .map_err(|e| format!("Couldn't create ViGEmBus event: {e}"))?;
+        let notify_event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
+            Ok(h) => h,
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(event);
+                    let _ = CloseHandle(device);
+                }
+                return Err(format!("Couldn't create ViGEmBus notify event: {e}"));
             }
+        };
+
+        let mut serial_no = 0u32;
+        for candidate in 1..=128u32 {
+            let mut plugin = PluginTarget {
+                size: mem::size_of::<PluginTarget>() as u32,
+                serial_no: candidate,
+                target_type,
+                vendor_id,
+                product_id,
+            };
+            if ioctl_in(device, event, IOCTL_PLUGIN_TARGET, &mut plugin).is_ok() {
+                serial_no = candidate;
+                break;
+            }
+        }
+        if serial_no == 0 {
             unsafe {
-                let _ = CloseHandle(self.event);
-                let _ = CloseHandle(self.device);
+                let _ = CloseHandle(notify_event);
+                let _ = CloseHandle(event);
+                let _ = CloseHandle(device);
             }
+            return Err(format!(
+                "ViGEmBus had no free slot for a virtual {label} controller."
+            ));
+        }
+
+        let mut wait = SerialOnly {
+            size: mem::size_of::<SerialOnly>() as u32,
+            serial_no,
+        };
+        if let Err(code) = ioctl_in(device, event, IOCTL_WAIT_DEVICE_READY, &mut wait)
+            && code != 1
+        {
+            unplug_and_close(device, event, notify_event, serial_no);
+            return Err(format!(
+                "Virtual {label} wasn't ready (Win32 error {code})."
+            ));
+        }
+        Ok((device, event, notify_event, serial_no))
+    }
+
+    fn cancel_pending_io(device: HANDLE, overlapped: &OVERLAPPED, pending: bool) {
+        if !pending {
+            return;
+        }
+        unsafe {
+            let _ = CancelIoEx(device, Some(overlapped));
+            let mut transferred = 0u32;
+            let _ = GetOverlappedResult(device, overlapped, &mut transferred, true);
+        }
+    }
+
+    fn unplug_and_close(device: HANDLE, event: HANDLE, notify_event: HANDLE, serial_no: u32) {
+        if serial_no != 0 {
+            let mut unplug = SerialOnly {
+                size: mem::size_of::<SerialOnly>() as u32,
+                serial_no,
+            };
+            let _ = ioctl_in(device, event, IOCTL_UNPLUG_TARGET, &mut unplug);
+        }
+        unsafe {
+            let _ = CloseHandle(notify_event);
+            let _ = CloseHandle(event);
+            let _ = CloseHandle(device);
         }
     }
 

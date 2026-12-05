@@ -31,10 +31,23 @@
 > [!NOTE]
 > **Built largely with AI assistance.** Most of the code, reverse engineering, and documentation in this repository was written with AI coding agents, directed, tested on real hardware, and reviewed by a human. Everything is open source under MIT, so feel free to inspect, audit, or build it from source yourself.
 
-Windows has a long-standing Bluetooth quirk where Joy-Cons pair fine once, go to sleep, and then refuse to wake back up on a normal button press on certain adapters (especially Realtek). JoyPair gives you two ways to deal with that:
+Windows has a long-standing Bluetooth quirk where Joy-Cons pair fine once, go to sleep, and then refuse to wake back up on a normal button press on certain adapters (especially Realtek). JoyPair gives you two modes to choose from depending on your hardware and priorities:
 
-1. **Instant Wake Mode (Direct HCI):** Talks directly to a USB Bluetooth adapter over Microsoft's inbox `WinUSB.sys` driver instead of going through Windows `bthport.sys`. Pair each Joy-Con once, and pressing any normal button wakes it in about 350 to 460 ms. No Zadig, no test-signing, no custom kernel drivers, and no bundled proprietary firmware. Works best with a cheap dedicated USB Bluetooth dongle so your PC's built-in Bluetooth stays free for headphones and mice.
-2. **Standard Windows Bluetooth Mode:** Leaves your drivers completely alone. Uses the normal Windows Bluetooth stack, shows separate status for pairing, link state, and HID, and includes opt-in immediate unpairing and auto-pairing if your adapter needs a fresh SYNC every time.
+## Choosing a mode on Windows
+
+### Option 1: Instant Wake Mode (Direct HCI)
+
+Talks directly to a USB Bluetooth adapter over Microsoft's inbox `WinUSB.sys` driver instead of going through Windows `bthport.sys`. No Zadig, no test-signing, no custom kernel drivers, and no bundled proprietary firmware.
+
+- **Best for:** Reliable ~200 to 460 ms normal-button wakes on adapters where Windows drops sleeping Joy-Cons. Works best with a cheap dedicated USB Bluetooth dongle so your PC's built-in Bluetooth stays free for headphones and mice.
+- **Tradeoffs:** Because `WinUSB.sys` bypasses Windows' Bluetooth HID stack, Windows does not create native Nintendo Switch HID devices. Instead, JoyPair exposes your Joy-Cons as a virtual **Xbox 360** (default) or **DualShock 4 with 6-axis gyro** controller through ViGEmBus, plus an optional **Cemuhook DSU** motion server (UDP 26760) for emulators. You get working gyro and standard 2-motor rumble, but not Nintendo's fine frequency-swept HD Rumble waveforms, and games/Steam will show Xbox or PlayStation prompts instead of Joy-Con icons. See [docs/direct-hci-architecture.md](docs/direct-hci-architecture.md) for the full technical reasoning.
+
+### Option 2: Standard Windows Bluetooth Mode
+
+Leaves your drivers completely untouched and uses the normal Windows Bluetooth stack, with separate status for pairing, link state, and HID.
+
+- **Best for:** Keeping true native Nintendo Switch HID devices for Steam Input (Joy-Con icons, Steam's own L/R merging and gyro) and Switch emulators that use raw HD Rumble waveforms.
+- **Tradeoffs:** Whether a sleeping Joy-Con wakes back up on a normal button press depends entirely on your Bluetooth adapter and Windows driver. If your hardware refuses to reconnect, you have to re-pair with the SYNC button each time (JoyPair's opt-in immediate unpairing and auto-pairing streamline that loop, but cannot force Windows to accept a normal-button wake).
 
 ## Quick start (Instant Wake Mode)
 
@@ -66,11 +79,11 @@ Standard Windows Bluetooth Mode works with any Windows 11 Bluetooth adapter and 
 Controller input features are optional and live under **Settings**:
 
 - Each connected Joy-Con card stays compact by default (icon, wake time, battery). Click **Test inputs** on any controller to expand live sticks, buttons, and raw gyro/accel values.
-- Turning on **Virtual controller (ViGEmBus)** uses [ViGEmBus](https://github.com/ViGEm/ViGEmBus) to expose your Joy-Cons as either an **Xbox 360 (XInput)** pad or a **DualShock 4 with 6-axis gyro** (`DS4_REPORT_EX`). DualShock 4 mode passes calibrated gyroscope and accelerometer data natively to Steam Input, Dolphin, Cemu, and Ryujinx. You can merge Left + Right into one controller (both show Player 1 LED 1, like on a Switch) or split them into separate pads with sequential P1-P4 LEDs, and toggle A/B and X/Y label swapping.
+- Turning on **Virtual controller (ViGEmBus)** uses [ViGEmBus](https://github.com/ViGEm/ViGEmBus) to expose your Joy-Cons as either an **Xbox 360 (XInput)** pad or a **DualShock 4 with 6-axis gyro** (`DS4_REPORT_EX`), including standard 2-motor rumble passthrough to your Joy-Cons. DualShock 4 mode passes calibrated gyroscope and accelerometer data natively to Steam Input, Dolphin, Cemu, and Ryujinx. You can merge Left + Right into one controller (both show Player 1 LED 1, like on a Switch) or split them into separate pads with sequential P1-P4 LEDs, and toggle A/B and X/Y label swapping.
 - Turning on **Cemuhook DSU motion server (UDP 26760)** streams calibrated 6-axis gyro and accelerometer data on `127.0.0.1:26760` for Dolphin, Cemu, Ryujinx, Yuzu, and PCSX2. It works with or without ViGEmBus, and exposes either a combined slot (when merged) or individual L/R slots (when split).
 - In Standard Windows Bluetooth mode, leave the virtual gamepad off if Steam Input or a game already handles your Joy-Cons directly, otherwise you will get double input. ViGEmBus must be installed separately; JoyPair never installs kernel drivers for you.
 
-Not implemented yet: HD rumble, SPI stick calibration, and custom key remapping.
+Not implemented yet: Switch-specific HD Rumble haptic textures, SPI stick calibration, and custom key remapping.
 
 The HID report layout and mapping logic were informed by [BetterJoy](https://github.com/Davidobot/BetterJoy) by David Khachaturov (MIT). JoyPair is not affiliated with BetterJoy. See [NOTICE](NOTICE) for details.
 

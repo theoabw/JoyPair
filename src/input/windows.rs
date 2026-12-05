@@ -3,25 +3,28 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::CString,
-    rc::Rc,
     sync::{Arc, Mutex, mpsc::Receiver},
     thread,
     time::{Duration, Instant},
 };
 
 use hidapi::{BusType, HidApi, HidDevice};
-use vigem_client::{Client, Error as VigemError, TargetId, XGamepad, Xbox360Wired};
+use vigem_client::Client;
 
 use crate::config::VirtualGamepadKind;
 
 use super::{
     ControllerInput, ControllerKind, GamepadOutput, GamepadState, InputCommand, InputSettings,
     InputSnapshot, Link,
-    ds4::{Ds4Frame, micros_to_ds4_timestamp, win::Ds4Target},
+    ds4::{
+        Ds4Frame, micros_to_ds4_timestamp,
+        win::{Ds4Target, X360Target},
+    },
     dsu::{DSU_DEFAULT_PORT, DsuServer, DsuSlotState, slot_from_gamepad},
     imu::{GyroCalibrator, ImuReading},
     mapping,
     protocol::{NEUTRAL_RUMBLE, NINTENDO_VENDOR_ID, parse_standard_report},
+    rumble::{RumbleMotors, encode_hd_rumble},
 };
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
@@ -177,6 +180,16 @@ pub(super) fn run(
             .map(|device| device.input.clone())
             .collect();
         pads.sync(settings.virtual_gamepad, &settings, &controllers);
+        for (key, motors) in pads.take_rumble_updates() {
+            if let Some(device) = devices.get_mut(&key) {
+                let mut report = [0u8; 10];
+                report[0] = 0x10;
+                report[1] = device.packet & 0x0F;
+                device.packet = device.packet.wrapping_add(1);
+                report[2..10].copy_from_slice(&encode_hd_rumble(motors));
+                let _ = device.handle.write(&report);
+            }
+        }
 
         if last_publish.elapsed() >= PUBLISH_INTERVAL {
             publish_snapshot(&shared, &settings, &pads, &devices, &device_error);
@@ -425,8 +438,10 @@ fn publish(
     }
 }
 
+const RUMBLE_KEEPALIVE: Duration = Duration::from_millis(180);
+
 enum VirtualTarget {
-    Xbox360(Xbox360Wired<Rc<Client>>),
+    Xbox360(X360Target),
     DualShock4(Ds4Target),
 }
 
@@ -444,11 +459,22 @@ impl VirtualTarget {
             Self::DualShock4(_) => "Virtual DualShock 4 (gyro)",
         }
     }
+
+    fn poll_rumble(&mut self) -> RumbleMotors {
+        match self {
+            Self::Xbox360(t) => t.poll_rumble(),
+            Self::DualShock4(t) => t.poll_rumble(),
+        }
+    }
 }
 
 struct DesiredOutput {
+    /// Stable slot key used to keep the ViGEmBus target plugged in across L/R
+    /// wake-ups without hot-unplugging the virtual controller in Steam/games.
+    target_key: String,
     label: String,
     seed: String,
+    source_keys: Vec<String>,
     link: Link,
     battery: u8,
     charging: bool,
@@ -458,12 +484,14 @@ struct DesiredOutput {
 }
 
 pub(crate) struct VirtualPads {
-    client: Option<Rc<Client>>,
     pub(crate) driver_available: bool,
     connect_error: Option<String>,
     targets: HashMap<String, VirtualTarget>,
+    labels: HashMap<String, String>,
     states: HashMap<String, GamepadState>,
     calibrators: HashMap<String, GyroCalibrator>,
+    last_rumble: HashMap<String, (RumbleMotors, Instant)>,
+    rumble_queue: Vec<(String, RumbleMotors)>,
     dsu: DsuServer,
     started_at: Instant,
 }
@@ -471,25 +499,29 @@ pub(crate) struct VirtualPads {
 impl VirtualPads {
     pub(crate) fn new() -> Self {
         match Client::connect() {
-            Ok(client) => Self {
-                client: Some(Rc::new(client)),
+            Ok(_client) => Self {
                 driver_available: true,
                 connect_error: None,
                 targets: HashMap::new(),
+                labels: HashMap::new(),
                 states: HashMap::new(),
                 calibrators: HashMap::new(),
+                last_rumble: HashMap::new(),
+                rumble_queue: Vec::new(),
                 dsu: DsuServer::new(DSU_DEFAULT_PORT),
                 started_at: Instant::now(),
             },
             Err(error) => Self {
-                client: None,
                 driver_available: false,
                 connect_error: Some(format!(
                     "ViGEmBus isn't available ({error}). Install the ViGEmBus driver to use virtual gamepads. Pairing, input monitoring, and DSU motion don't need it."
                 )),
                 targets: HashMap::new(),
+                labels: HashMap::new(),
                 states: HashMap::new(),
                 calibrators: HashMap::new(),
+                last_rumble: HashMap::new(),
+                rumble_queue: Vec::new(),
                 dsu: DsuServer::new(DSU_DEFAULT_PORT),
                 started_at: Instant::now(),
             },
@@ -504,12 +536,47 @@ impl VirtualPads {
         self.dsu.status_line()
     }
 
+    pub(crate) fn take_rumble_updates(&mut self) -> Vec<(String, RumbleMotors)> {
+        std::mem::take(&mut self.rumble_queue)
+    }
+
+    fn queue_rumble(&mut self, key: &str, motors: RumbleMotors, now: Instant) {
+        let should_send = match self.last_rumble.get(key) {
+            Some((prev, sent_at)) => {
+                *prev != motors || (motors.is_active() && now.duration_since(*sent_at) >= RUMBLE_KEEPALIVE)
+            }
+            None => motors.is_active(),
+        };
+        if should_send {
+            self.last_rumble.insert(key.to_string(), (motors, now));
+            self.rumble_queue.push((key.to_string(), motors));
+        }
+    }
+
+    fn stop_all_rumble(&mut self, now: Instant) {
+        let active: Vec<String> = self
+            .last_rumble
+            .iter()
+            .filter(|(_, (m, _))| m.is_active())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in active {
+            self.last_rumble
+                .insert(key.clone(), (RumbleMotors::OFF, now));
+            self.rumble_queue.push((key, RumbleMotors::OFF));
+        }
+    }
+
     pub(crate) fn outputs(&self) -> Vec<GamepadOutput> {
         let mut outputs: Vec<GamepadOutput> = self
             .targets
             .iter()
-            .map(|(label, target)| GamepadOutput {
-                label: label.clone(),
+            .map(|(key, target)| GamepadOutput {
+                label: self
+                    .labels
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| key.clone()),
                 plugged: true,
                 detail: Some(target.detail().into()),
             })
@@ -559,41 +626,44 @@ impl VirtualPads {
             self.dsu.poll_and_push(slots);
         }
 
+        let now = Instant::now();
         if !enabled {
             if !self.targets.is_empty() {
                 self.targets.clear();
+                self.labels.clear();
                 self.states.clear();
             }
+            self.stop_all_rumble(now);
             return;
         }
-        let Some(client) = &self.client else {
+        if !self.driver_available {
             return;
-        };
+        }
 
         let target_kind = settings.virtual_gamepad_kind;
-        let desired_labels: HashSet<&str> =
-            desired.iter().map(|out| out.label.as_str()).collect();
-        self.targets.retain(|label, target| {
-            desired_labels.contains(label.as_str()) && target.kind() == target_kind
+        let desired_keys: HashSet<&str> =
+            desired.iter().map(|out| out.target_key.as_str()).collect();
+        self.targets.retain(|key, target| {
+            desired_keys.contains(key.as_str()) && target.kind() == target_kind
         });
+        self.labels
+            .retain(|key, _| self.targets.contains_key(key));
         self.states
-            .retain(|label, _| self.targets.contains_key(label));
+            .retain(|key, _| self.targets.contains_key(key));
+        self.last_rumble
+            .retain(|key, _| active_keys.contains(key.as_str()));
 
         let ds4_timestamp = micros_to_ds4_timestamp(self.started_at.elapsed().as_micros());
 
         for out in desired {
-            if !self.targets.contains_key(&out.label) {
+            self.labels.insert(out.target_key.clone(), out.label.clone());
+            if !self.targets.contains_key(&out.target_key) {
                 let created = match target_kind {
-                    VirtualGamepadKind::Xbox360 => {
-                        let mut target = Xbox360Wired::new(client.clone(), TargetId::XBOX360_WIRED);
-                        target
-                            .plugin()
-                            .and_then(|()| target.wait_ready())
-                            .map(|()| VirtualTarget::Xbox360(target))
-                            .map_err(|error| {
-                                format!("Couldn't create a virtual Xbox 360 controller: {error}")
-                            })
-                    }
+                    VirtualGamepadKind::Xbox360 => X360Target::connect_and_plugin()
+                        .map(VirtualTarget::Xbox360)
+                        .map_err(|error| {
+                            format!("Couldn't create a virtual Xbox 360 controller: {error}")
+                        }),
                     VirtualGamepadKind::DualShock4 => Ds4Target::connect_and_plugin()
                         .map(VirtualTarget::DualShock4)
                         .map_err(|error| {
@@ -602,8 +672,8 @@ impl VirtualPads {
                 };
                 match created {
                     Ok(target) => {
-                        self.targets.insert(out.label.clone(), target);
-                        self.states.remove(&out.label);
+                        self.targets.insert(out.target_key.clone(), target);
+                        self.states.remove(&out.target_key);
                     }
                     Err(msg) => {
                         self.connect_error = Some(msg);
@@ -611,72 +681,56 @@ impl VirtualPads {
                     }
                 }
             }
-            let Some(target) = self.targets.get_mut(&out.label) else {
+            let Some(target) = self.targets.get_mut(&out.target_key) else {
                 continue;
             };
+            let rumble = target.poll_rumble();
             match target {
                 VirtualTarget::Xbox360(x360) => {
-                    if self.states.get(&out.label) == Some(&out.state) {
-                        continue;
-                    }
-                    let report = XGamepad {
-                        buttons: vigem_client::XButtons(out.state.buttons),
-                        left_trigger: out.state.left_trigger,
-                        right_trigger: out.state.right_trigger,
-                        thumb_lx: out.state.thumb_lx,
-                        thumb_ly: out.state.thumb_ly,
-                        thumb_rx: out.state.thumb_rx,
-                        thumb_ry: out.state.thumb_ry,
-                    };
-                    match x360.update(&report) {
-                        Ok(()) => {
-                            self.states.insert(out.label, out.state);
-                        }
-                        Err(error) if virtual_target_not_ready(&error) => {}
-                        Err(error) => {
-                            self.connect_error =
-                                Some(format!("Virtual controller update failed: {error}"));
+                    if self.states.get(&out.target_key) != Some(&out.state) {
+                        match x360.update(&out.state) {
+                            Ok(()) => {
+                                self.states.insert(out.target_key.clone(), out.state);
+                            }
+                            Err(259 | 31 | 55 | 1167) => {}
+                            Err(code) => {
+                                self.connect_error = Some(format!(
+                                    "Virtual Xbox 360 update failed (Win32 error {code})."
+                                ));
+                            }
                         }
                     }
                 }
                 VirtualTarget::DualShock4(ds4) => {
                     // Always submit DS4 frames when IMU is present so Steam/SDL gets
                     // smooth continuous gyro updates with a monotonic timestamp.
-                    if out.imu.is_none() && self.states.get(&out.label) == Some(&out.state) {
-                        continue;
-                    }
-                    let frame = Ds4Frame {
-                        gamepad: out.state,
-                        touchpad_click: out.capture,
-                        battery: out.battery,
-                        charging: out.charging,
-                        imu: out.imu,
-                        timestamp: ds4_timestamp,
-                    };
-                    match ds4.update_ex(&frame) {
-                        Ok(()) => {
-                            self.states.insert(out.label, out.state);
-                        }
-                        Err(259 | 31 | 55 | 1167) => {}
-                        Err(code) => {
-                            self.connect_error = Some(format!(
-                                "Virtual DualShock 4 update failed (Win32 error {code})."
-                            ));
+                    if out.imu.is_some() || self.states.get(&out.target_key) != Some(&out.state) {
+                        let frame = Ds4Frame {
+                            gamepad: out.state,
+                            touchpad_click: out.capture,
+                            battery: out.battery,
+                            charging: out.charging,
+                            imu: out.imu,
+                            timestamp: ds4_timestamp,
+                        };
+                        match ds4.update_ex(&frame) {
+                            Ok(()) => {
+                                self.states.insert(out.target_key.clone(), out.state);
+                            }
+                            Err(259 | 31 | 55 | 1167) => {}
+                            Err(code) => {
+                                self.connect_error = Some(format!(
+                                    "Virtual DualShock 4 update failed (Win32 error {code})."
+                                ));
+                            }
                         }
                     }
                 }
             }
+            for key in &out.source_keys {
+                self.queue_rumble(key, rumble, now);
+            }
         }
-    }
-}
-
-fn virtual_target_not_ready(error: &VigemError) -> bool {
-    match error {
-        VigemError::TargetNotReady => true,
-        // The ViGEmBus release used here can report "no more data" or a
-        // generic device failure while the new target is still initializing.
-        VigemError::WinError(259 | 31 | 55 | 1167) => true,
-        _ => false,
     }
 }
 
@@ -717,9 +771,18 @@ fn desired_outputs(
             let capture = left.is_some_and(|c| c.buttons.capture);
             let link = primary.map(|c| c.link).unwrap_or(Link::Bluetooth);
             let seed = primary.map(|c| c.key.clone()).unwrap_or_else(|| label.into());
+            let mut source_keys = Vec::new();
+            if let Some(l) = left {
+                source_keys.push(l.key.clone());
+            }
+            if let Some(r) = right {
+                source_keys.push(r.key.clone());
+            }
             outputs.push(DesiredOutput {
+                target_key: "merged-joycons".to_string(),
                 label: label.to_string(),
                 seed,
+                source_keys,
                 link,
                 battery,
                 charging,
@@ -730,8 +793,10 @@ fn desired_outputs(
         }
         if let Some(pro) = pro {
             outputs.push(DesiredOutput {
+                target_key: "pro-controller".to_string(),
                 label: "Pro Controller".to_string(),
                 seed: pro.key.clone(),
+                source_keys: vec![pro.key.clone()],
                 link: pro.link,
                 battery: pro.battery,
                 charging: pro.charging,
@@ -754,8 +819,10 @@ fn desired_outputs(
                 controller.kind.label().to_string()
             };
             outputs.push(DesiredOutput {
+                target_key: controller.key.clone(),
                 label,
                 seed: controller.key.clone(),
+                source_keys: vec![controller.key.clone()],
                 link: controller.link,
                 battery: controller.battery,
                 charging: controller.charging,

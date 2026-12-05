@@ -1166,6 +1166,28 @@ impl HciHost {
         Ok(())
     }
 
+    /// Send a raw 8-byte Joy-Con HD Rumble payload (`OUTPUT 0x10`) over the
+    /// open L2CAP HID-Interrupt channel.
+    pub fn send_rumble(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        addr: BdAddr,
+        rumble: [u8; 8],
+    ) -> Result<(), String> {
+        let Some(conn) = self
+            .connections
+            .values_mut()
+            .find(|c| c.addr == addr && c.hid_ready && c.interrupt.remote_cid != 0)
+        else {
+            return Ok(());
+        };
+        let pkt_num = conn.packet_num;
+        conn.packet_num = (conn.packet_num + 1) & 0x0F;
+        let payload = l2cap::build_joycon_rumble(pkt_num, rumble);
+        let frame = l2cap::wrap_l2cap(conn.interrupt.remote_cid, &payload);
+        transport.send_acl(conn.handle, 0x00, &frame)
+    }
+
     fn flush_setup_queues(&mut self, transport: &mut dyn HciTransport) -> Result<(), String> {
         let now = Instant::now();
 
