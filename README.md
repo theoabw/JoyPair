@@ -37,6 +37,17 @@ Windows has a long-standing Bluetooth quirk where Joy-Cons pair fine once, go to
 
 ### Linux
 
+Download the package for your x86-64 distribution from [GitHub Releases](https://github.com/theoabw/JoyPair/releases/latest). Open a terminal in the download folder and run the matching command. Replace `<version>` with the version in the downloaded filename.
+
+| Distribution | Install or upgrade |
+| --- | --- |
+| Ubuntu 24.04 LTS or newer | `sudo apt install ./joypair_<version>_amd64.deb` |
+| Arch Linux | `sudo pacman -U ./joypair-<version>-1-x86_64.pkg.tar.zst` |
+
+Open **JoyPair** from your app launcher or run `joypair` in a terminal. The package also installs `joypair-cli`. If Bluetooth is inactive on Arch, start it with `sudo systemctl enable --now bluetooth`.
+
+JoyPair starts in Standard Bluetooth mode on a fresh install. Choose **Enable Fast Wake (Polkit)…** on the Controllers screen to set up Fast Wake and virtual controller permissions. If an upgrade prompts you to set up those permissions again, approve the setup in JoyPair.
+
 - **Standard Bluetooth (BlueZ) (default on Linux):** Uses Linux's built-in BlueZ + `hid-nintendo` stack with zero adapter disruption so Bluetooth headphones, mice, and keyboards keep working. Includes a 60-second **+ Pair Joy-Con** auto-pair window (with proper SSP bonding, `Trusted`, and `Connectable`), one-click **Fast Page Scan (`fast-connectable`)** via Polkit so sleeping Joy-Cons wake on a normal button press, one-click **Disconnect**, Nintendo `/dev/hidraw` `uaccess` udev rules for live input preview & Steam Input, Cemuhook DSU, and optional `/dev/uinput` Xbox 360 or `/dev/uhid` DualShock 4 + Motion Sensors output.
 - **Instant Wake Mode (Direct HCI) (recommended when 2+ Bluetooth adapters are detected):** Claims one Bluetooth adapter over Linux `HCI_CHANNEL_USER` (one-click Polkit setup grants `CAP_NET_ADMIN` + `/dev/uhid` & `/dev/uinput` access, then reclaims automatically across restarts/reboots with zero prompts) for ~270 ms normal-button wakes, Sleep-on-Quit, and **Native Joy-Con (`/dev/uhid`)** passthrough (`057E:2006/2007/2009` with real Steam Joy-Con detection, native gyro, and raw Nintendo HD Rumble). Works on a single adapter if you don't use Bluetooth for other devices; otherwise a second adapter keeps BlueZ free for headphones, mice, and keyboards.
 

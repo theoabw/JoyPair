@@ -84,7 +84,17 @@ pub fn run() -> Result<(), String> {
 /// (`--minimized`) when launched at OS login.
 pub fn run_with_options(start_minimized: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    crate::startup::ensure_linux_desktop_icon(APP_LOGO_DARK_PNG);
+    let app_id = if std::env::current_exe()
+        .is_ok_and(|exe| exe == std::path::Path::new("/usr/bin/joypair"))
+        && std::path::Path::new("/usr/share/applications/io.github.theoabw.JoyPair.desktop").is_file()
+    {
+        "io.github.theoabw.JoyPair"
+    } else {
+        crate::startup::ensure_linux_desktop_icon(APP_LOGO_DARK_PNG);
+        "joypair"
+    };
+    #[cfg(not(target_os = "linux"))]
+    let app_id = "joypair";
 
     let auto_scan = auto_scan_enabled(std::env::var("JOYPAIR_AUTO_SCAN").ok().as_deref());
     let preview_mode = preview_enabled(std::env::var("JOYPAIR_PREVIEW").ok().as_deref());
@@ -99,7 +109,7 @@ pub fn run_with_options(start_minimized: bool) -> Result<(), String> {
                 title: Some("JoyPair".into()),
                 ..Default::default()
             }),
-            app_id: Some("joypair".into()),
+            app_id: Some(app_id.into()),
             ..Default::default()
         };
         let mut hide_on_launch = false;
