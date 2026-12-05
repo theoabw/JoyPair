@@ -400,7 +400,7 @@ Changing to **`Role = 0x01` (Remain Slave / Peripheral)** immediately restored n
 
 An earlier BTstack patch in `src/classic/hid_host.c` proactively called `l2cap_create_channel(..., PSM_HID_INTERRUPT)` from the host as soon as incoming `HID-Control` opened. On a normal-button wake, the Joy-Con replied `L2CAP Connection Response - Pending (0x0001)` and deadlocked until supervision timeout (`0x08`).
 
-Reverting to the standard Bluetooth HID Host flow — waiting passively for the Joy-Con to initiate `PSM 0x0013`, which arrives ~130 ms after `HID-Control` finishes configuring — eliminated the deadlock.
+Reverting to the standard Bluetooth HID Host flow (waiting passively for the Joy-Con to initiate `PSM 0x0013`, which arrives ~130 ms after `HID-Control` finishes configuring) eliminated the deadlock.
 
 ### 3. Page Scan starvation and out-of-spec Interlaced Page Scan parameters
 
@@ -452,9 +452,9 @@ Once `Role = 0x01` was proven to be the decisive fix, we tested whether stock Wi
 
 ### Live ETW test of `Slave Role COD Masks` and `RoleChangeEnabled`
 
-The Windows registry contains `HKLM\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Slave Role COD Masks`, which defaults to 24 bytes covering three Class-of-Device `(mask, value)` pairs (`00001F00/00000400`, `00200000/00200000`, `00040000/00040000` — Audio/Video, Audio, Rendering).
+The Windows registry contains `HKLM\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Slave Role COD Masks`, which defaults to 24 bytes covering three Class-of-Device `(mask, value)` pairs (`00001F00/00000400`, `00200000/00200000`, `00040000/00040000` for Audio/Video, Audio, and Rendering).
 
-Appending a fourth entry matching Peripheral/Gamepad (`mask = 0x00001F00, value = 0x00000500`) and restarting the adapter (`pnputil /restart-device`) took effect immediately without a reboot — and proved the registry key works in the **opposite** direction:
+Appending a fourth entry matching Peripheral/Gamepad (`mask = 0x00001F00, value = 0x00000500`) and restarting the adapter (`pnputil /restart-device`) took effect immediately without a reboot, and proved the registry key works in the **opposite** direction:
 
 - `Slave Role COD Masks` lists remote device classes that Windows forces **into the remote Slave role** (meaning Windows insists even harder on becoming Master).
 - In the live BTHPORT ETW capture, Windows still sent `HCI_Accept_Connection_Request` with `Role = 0x00`, and then actively sent `HCI_Switch_Role (0x080B, Role = 0x00 Become Master)` twice and cleared the Role Switch bit in `Write Link Policy Settings (0x000E)`.

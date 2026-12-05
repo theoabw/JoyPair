@@ -145,4 +145,3 @@ JOYPAIR_PREVIEW=1 cargo run
 - [Reconnection experiments and `bthport.sys` notes](docs/reconnect-experiments.md)
 - [Windows Bluetooth API notes](docs/windows-api-notes.md)
 - [Hardware validation checklist](docs/hardware-validation.md)
-- [Acceptance checks](ACCEPTANCE.md)
