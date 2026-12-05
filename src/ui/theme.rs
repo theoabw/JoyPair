@@ -122,6 +122,11 @@ pub(super) fn set_active(is_dark: bool) {
     ACTIVE_DARK.with(|slot| slot.set(is_dark));
 }
 
+/// Returns whether the active render pass is using the dark palette.
+pub(super) fn is_dark() -> bool {
+    ACTIVE_DARK.with(Cell::get)
+}
+
 /// Read the active palette for the current render pass.
 pub(super) fn palette() -> Palette {
     if ACTIVE_DARK.with(Cell::get) {

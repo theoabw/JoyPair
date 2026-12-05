@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="resources/joypair.png" width="184" height="184" alt="JoyPair logo">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="resources/joypair.png">
+    <source media="(prefers-color-scheme: light)" srcset="resources/joypair-light.png">
+    <img src="resources/joypair.png" width="184" height="184" alt="JoyPair logo">
+  </picture>
 </p>
 
 <h1 align="center">JoyPair</h1>
@@ -14,6 +18,14 @@
   <a href="https://github.com/theoabw/JoyPair/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/theoabw/JoyPair/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/theoabw/JoyPair?style=flat-square" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011-0078D4?style=flat-square" alt="Windows 11">
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshot-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/media/screenshot-light.png">
+    <img src="docs/media/screenshot-dark.png" width="760" alt="JoyPair Controllers view with two Joy-Cons connected via Instant Wake Mode">
+  </picture>
 </p>
 
 > [!NOTE]

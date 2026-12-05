@@ -20,12 +20,31 @@ use gpui::{
     px, rgb, rgba, size,
 };
 
-const APP_LOGO_PNG: &[u8] = include_bytes!("../../resources/joypair.png");
+const APP_LOGO_DARK_PNG: &[u8] = include_bytes!("../../resources/joypair.png");
+const APP_LOGO_LIGHT_PNG: &[u8] = include_bytes!("../../resources/joypair-light.png");
 
-fn app_logo_image() -> Arc<Image> {
-    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
-    LOGO.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, APP_LOGO_PNG.to_vec())))
-        .clone()
+fn app_logo_image(is_dark: bool) -> Arc<Image> {
+    static LOGO_DARK: OnceLock<Arc<Image>> = OnceLock::new();
+    static LOGO_LIGHT: OnceLock<Arc<Image>> = OnceLock::new();
+    if is_dark {
+        LOGO_DARK
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    APP_LOGO_DARK_PNG.to_vec(),
+                ))
+            })
+            .clone()
+    } else {
+        LOGO_LIGHT
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    APP_LOGO_LIGHT_PNG.to_vec(),
+                ))
+            })
+            .clone()
+    }
 }
 
 use crate::bluetooth::{
@@ -870,7 +889,7 @@ impl PairingApp {
                     .border_b_1()
                     .border_color(rgb(theme::palette().border))
                     .child(
-                        img(app_logo_image())
+                        img(app_logo_image(theme::is_dark()))
                             .size(px(38.0))
                             .rounded_lg()
                             .flex_shrink_0(),
