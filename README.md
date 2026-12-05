@@ -155,6 +155,10 @@ To preview the UI layout without Bluetooth hardware:
 JOYPAIR_PREVIEW=1 cargo run
 ```
 
+## Contributing
+
+Bug reports, hardware reports, feature requests, and pull requests are welcome. If you'd like to help bring JoyPair to macOS, we'd welcome a PR. If something is broken or missing, feel free to open an issue even if you don't plan to work on it yourself. [Contribution guide](CONTRIBUTING.md) · [Issue tracker](https://github.com/theoabw/JoyPair/issues)
+
 ## Docs
 
 - [Direct HCI architecture and compatibility](docs/direct-hci-architecture.md)
