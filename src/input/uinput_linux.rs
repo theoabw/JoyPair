@@ -172,9 +172,9 @@ pub fn is_uinput_accessible() -> Result<(), String> {
             if err.raw_os_error() == Some(libc::ENODEV)
                 && crate::direct_hci::transport_linux::kernel_modules_dir_missing()
             {
-                "/dev/uinput kernel module isn't loaded (your kernel was updated since boot — reboot once to load uhid/uinput).".into()
+                "/dev/uinput kernel module isn't loaded (your kernel was updated since boot; reboot once to load uhid/uinput).".into()
             } else if err.raw_os_error() == Some(libc::ENODEV) {
-                "/dev/uinput kernel module isn't loaded yet — click Enable access (Polkit) to run `modprobe uinput` and configure udev.".into()
+                "/dev/uinput kernel module isn't loaded yet. Click Enable access (Polkit) to run `modprobe uinput` and configure udev.".into()
             } else {
                 format!(
                     "/dev/uinput isn't accessible ({err}). Click Enable access (Polkit) to configure udev."

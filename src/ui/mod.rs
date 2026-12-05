@@ -681,7 +681,7 @@ impl PairingApp {
             ),
             Some(_) if pairing_secs.is_some() => (
                 format!(
-                    "Pairing — hold SYNC on your Joy-Con ({}s)",
+                    "Pairing: hold SYNC on your Joy-Con ({}s)",
                     pairing_secs.unwrap_or(0)
                 ),
                 theme::palette().accent,
@@ -1401,7 +1401,7 @@ impl PairingApp {
                                             .text_sm()
                                             .font_weight(FontWeight::BOLD)
                                             .child(if cfg!(target_os = "linux") {
-                                                "Second Bluetooth adapter detected — Instant Wake recommended"
+                                                "Second Bluetooth adapter detected (Instant Wake recommended)"
                                             } else {
                                                 "Want instant button-press wake without SYNC?"
                                             }),
@@ -1645,7 +1645,7 @@ impl PairingApp {
             let hint = if cfg!(target_os = "linux")
                 && snapshot.is_some_and(|s| s.bluez_fast_connectable == Some(true))
             {
-                "Sleeping — press any button on this Joy-Con to wake it (Fast Page Scan active)."
+                "Sleeping. Press any button on this Joy-Con to wake it (Fast Page Scan active)."
             } else {
                 RECONNECT_HINT
             };

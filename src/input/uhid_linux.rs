@@ -208,9 +208,9 @@ pub fn is_uhid_accessible() -> Result<(), String> {
             if err.raw_os_error() == Some(libc::ENODEV)
                 && crate::direct_hci::transport_linux::kernel_modules_dir_missing()
             {
-                "/dev/uhid kernel module isn't loaded (your kernel was updated since boot — reboot once to load uhid/uinput).".into()
+                "/dev/uhid kernel module isn't loaded (your kernel was updated since boot; reboot once to load uhid/uinput).".into()
             } else if err.raw_os_error() == Some(libc::ENODEV) {
-                "/dev/uhid kernel module isn't loaded yet — click Enable access (Polkit) to run `modprobe uhid` and configure udev.".into()
+                "/dev/uhid kernel module isn't loaded yet. Click Enable access (Polkit) to run `modprobe uhid` and configure udev.".into()
             } else {
                 format!(
                     "/dev/uhid isn't accessible ({err}). Click Enable access (Polkit) to configure udev."

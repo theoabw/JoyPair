@@ -789,15 +789,15 @@ pub fn enumerate_adapters() -> Result<Vec<AdapterInfo>, String> {
             ),
             (Some(true), true) => (
                 false,
-                "Managed by BlueZ (powered on) — click Set up to switch to Direct HCI".to_string(),
+                "Managed by BlueZ (powered on). Click Set up to switch to Direct HCI".to_string(),
             ),
             (Some(false), false) => (
                 false,
-                "Adapter powered off — click Set up to grant Direct HCI permissions (Polkit)".to_string(),
+                "Adapter powered off. Click Set up to grant Direct HCI permissions (Polkit)".to_string(),
             ),
             (Some(true), false) => (
                 false,
-                "Managed by BlueZ — click Set up for one-click Direct HCI permissions (Polkit)".to_string(),
+                "Managed by BlueZ. Click Set up for one-click Direct HCI permissions (Polkit)".to_string(),
             ),
             (None, true) => (
                 true,
@@ -805,7 +805,7 @@ pub fn enumerate_adapters() -> Result<Vec<AdapterInfo>, String> {
             ),
             (None, false) => (
                 false,
-                "Managed by BlueZ — click Set up for one-click Direct HCI permissions (Polkit)".to_string(),
+                "Managed by BlueZ. Click Set up for one-click Direct HCI permissions (Polkit)".to_string(),
             ),
         };
 

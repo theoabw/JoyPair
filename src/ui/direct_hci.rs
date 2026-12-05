@@ -420,7 +420,7 @@ impl PairingApp {
                                 .child("Note: Only one Bluetooth adapter found"),
                         )
                         .child(theme::muted(
-                            "Direct HCI takes exclusive ownership of one Bluetooth radio, which pauses BlueZ for headphones, mice, and keyboards until you restore it. If you don't use Bluetooth for other devices on this PC, using your only adapter works fine — otherwise, stick with Standard Bluetooth (BlueZ) or add a second USB dongle.",
+                            "Direct HCI takes exclusive ownership of one Bluetooth radio, which pauses BlueZ for headphones, mice, and keyboards until you restore it. If you don't use Bluetooth for other devices on this PC, using your only adapter works fine; otherwise, stick with Standard Bluetooth (BlueZ) or add a second USB dongle.",
                         )),
                 );
             }
@@ -752,7 +752,7 @@ impl PairingApp {
                         }
                     };
                     format!(
-                        "{dev} not accessible — enable access in Settings for {kind_label} output.{dsu_suffix}"
+                        "{dev} not accessible. Enable access in Settings for {kind_label} output.{dsu_suffix}"
                     )
                 }
             } else {
@@ -774,7 +774,7 @@ impl PairingApp {
             )
         } else {
             let ready_msg = if cfg!(target_os = "linux") {
-                format!("{kind_label} ready — attaches automatically when a Joy-Con wakes.{dsu_suffix}")
+                format!("{kind_label} ready. Attaches automatically when a Joy-Con wakes.{dsu_suffix}")
             } else {
                 format!(
                     "{kind_label} ready (ViGEmBus detected) — plugs in when a Joy-Con wakes.{dsu_suffix}"
@@ -995,7 +995,7 @@ impl PairingApp {
                     "Instant Wake (Direct HCI)"
                 },
                 if has_spare_adapter {
-                    "2+ Bluetooth adapters detected — dedicate a spare adapter over Linux HCI_CHANNEL_USER for ~270 ms wakes, Sleep-on-Quit, and /dev/uhid Native Joy-Con passthrough while your main BlueZ adapter stays untouched."
+                    "2+ Bluetooth adapters detected. Dedicate a spare adapter over Linux HCI_CHANNEL_USER for ~270 ms wakes, Sleep-on-Quit, and /dev/uhid Native Joy-Con passthrough while your main BlueZ adapter stays untouched."
                 } else {
                     "Takes exclusive ownership of one Bluetooth adapter over Linux HCI_CHANNEL_USER for ~270 ms wakes, Sleep-on-Quit, and /dev/uhid Native Joy-Con passthrough. Works on a single adapter if you don't use Bluetooth for other devices; otherwise a second adapter is recommended so BlueZ keeps running for headphones, mice, and keyboards."
                 },
