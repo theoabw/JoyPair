@@ -91,6 +91,7 @@ pub(super) fn input_snapshot() -> InputSnapshot {
                 imu: Some(ImuSample {
                     accel: [0x0F, -0x03, 0x07],
                     gyro: [0x01, -0x02, 0x03],
+                    ..ImuSample::default()
                 }),
             },
             ControllerInput {
@@ -114,6 +115,7 @@ pub(super) fn input_snapshot() -> InputSnapshot {
                 imu: Some(ImuSample {
                     accel: [0x02, 0x0E, -0x04],
                     gyro: [-0x01, 0x02, 0x00],
+                    ..ImuSample::default()
                 }),
             },
         ],

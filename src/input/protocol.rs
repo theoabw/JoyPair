@@ -4,6 +4,8 @@
 //! notes and the behavior of BetterJoy. Direct HCI can apply the controller's
 //! SPI stick calibration to the decoded values.
 
+use std::time::Instant;
+
 use crate::bluetooth::Side;
 
 pub const NINTENDO_VENDOR_ID: u16 = 0x057E;
@@ -238,10 +240,21 @@ impl StickCalibration {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImuSample {
     pub accel: [i16; 3],
     pub gyro: [i16; 3],
+    pub(crate) received_at: Instant,
+}
+
+impl Default for ImuSample {
+    fn default() -> Self {
+        Self {
+            accel: [0; 3],
+            gyro: [0; 3],
+            received_at: Instant::now(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -320,18 +333,25 @@ pub fn parse_standard_report(kind: ControllerKind, data: &[u8]) -> Option<Parsed
     let charging = battery_raw & 0x01 != 0;
     let battery = battery_raw & 0x0E;
 
-    let imu = if data[13..25].iter().any(|byte| *byte != 0) {
+    // Each full report contains three motion samples. The last populated one
+    // is closest to the time of this report.
+    let imu = if let Some(sample) = data[13..49]
+        .chunks_exact(12)
+        .rev()
+        .find(|sample| sample.iter().any(|byte| *byte != 0))
+    {
         Some(ImuSample {
             accel: [
-                i16::from_le_bytes([data[13], data[14]]),
-                i16::from_le_bytes([data[15], data[16]]),
-                i16::from_le_bytes([data[17], data[18]]),
+                i16::from_le_bytes([sample[0], sample[1]]),
+                i16::from_le_bytes([sample[2], sample[3]]),
+                i16::from_le_bytes([sample[4], sample[5]]),
             ],
             gyro: [
-                i16::from_le_bytes([data[19], data[20]]),
-                i16::from_le_bytes([data[21], data[22]]),
-                i16::from_le_bytes([data[23], data[24]]),
+                i16::from_le_bytes([sample[6], sample[7]]),
+                i16::from_le_bytes([sample[8], sample[9]]),
+                i16::from_le_bytes([sample[10], sample[11]]),
             ],
+            received_at: Instant::now(),
         })
     } else {
         None
@@ -361,6 +381,23 @@ mod tests {
         report[6..9].copy_from_slice(&[0x00, 0x08, 0x80]); // left at center
         report[9..12].copy_from_slice(&[0x00, 0x08, 0x80]); // right at center
         report
+    }
+
+    #[test]
+    fn full_report_uses_the_most_recent_populated_imu_sample() {
+        let mut data = report();
+        data[19..21].copy_from_slice(&12_i16.to_le_bytes());
+        data[43..45].copy_from_slice(&34_i16.to_le_bytes());
+        let read = |data: &[u8]| {
+            parse_standard_report(ControllerKind::JoyConLeft, data)
+                .unwrap()
+                .imu
+                .unwrap()
+                .gyro[0]
+        };
+        assert_eq!(read(&data), 34);
+        data[43..45].fill(0);
+        assert_eq!(read(&data), 12);
     }
 
     #[test]
