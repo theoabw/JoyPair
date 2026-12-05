@@ -50,6 +50,9 @@ pub struct DirectHciSnapshot {
     pub controllers: Vec<ControllerInput>,
     pub reconnect_ms_by_key: BTreeMap<String, u32>,
     pub virtual_gamepad: bool,
+    pub virtual_gamepad_kind: crate::config::VirtualGamepadKind,
+    pub dsu_server: bool,
+    pub dsu_status: Option<String>,
     pub merge_joycons: bool,
     pub swap_ab_xy: bool,
     pub driver_available: bool,
@@ -77,6 +80,9 @@ impl DirectHciSnapshot {
             controllers: Vec::new(),
             reconnect_ms_by_key: BTreeMap::new(),
             virtual_gamepad: settings.virtual_gamepad,
+            virtual_gamepad_kind: settings.virtual_gamepad_kind,
+            dsu_server: settings.dsu_server,
+            dsu_status: None,
             merge_joycons: settings.merge_joycons,
             swap_ab_xy: settings.swap_ab_xy,
             driver_available: false,
@@ -390,7 +396,11 @@ impl WorkerState {
             self.push_log(format!("Stopped Direct HCI on {}.", session.adapter.label));
             self.notice = Some("Direct HCI stopped.".into());
         }
-        self.virtual_pads.sync(false, &self.settings, &[]);
+        let inactive = InputSettings {
+            dsu_server: false,
+            ..self.settings
+        };
+        self.virtual_pads.sync(false, &inactive, &[]);
     }
 
     fn sync_virtual_pads(&mut self) {
@@ -399,8 +409,13 @@ impl WorkerState {
             .as_ref()
             .map(|session| session.live.values().cloned().collect())
             .unwrap_or_default();
-        let enable = self.active.is_some() && self.settings.virtual_gamepad;
-        self.virtual_pads.sync(enable, &self.settings, &controllers);
+        let active = self.active.is_some();
+        let enable = active && self.settings.virtual_gamepad;
+        let effective = InputSettings {
+            dsu_server: active && self.settings.dsu_server,
+            ..self.settings
+        };
+        self.virtual_pads.sync(enable, &effective, &controllers);
     }
 
     fn handle_command(&mut self, cmd: DirectHciCommand) {
@@ -778,7 +793,7 @@ impl WorkerState {
         for line in logs_to_push {
             self.push_log(line);
         }
-        if pads_dirty {
+        if pads_dirty || self.settings.dsu_server {
             self.sync_virtual_pads();
         }
         true
@@ -790,10 +805,11 @@ impl WorkerState {
         snap.driver_busy = self.driver_busy;
         snap.adapters = self.adapters.clone();
         snap.driver_available = self.virtual_pads.driver_available();
+        snap.dsu_status = self.virtual_pads.dsu_status();
         snap.outputs = self.virtual_pads.outputs();
         snap.logs = self.logs.iter().cloned().collect();
         snap.error = self.error.clone().or_else(|| {
-            if self.active.is_some() && self.settings.virtual_gamepad {
+            if self.active.is_some() && (self.settings.virtual_gamepad || self.settings.dsu_server) {
                 self.virtual_pads.error()
             } else {
                 None
@@ -933,6 +949,8 @@ mod tests {
         let settings = InputSettings {
             monitoring: true,
             virtual_gamepad: true,
+            virtual_gamepad_kind: crate::config::VirtualGamepadKind::DualShock4,
+            dsu_server: true,
             merge_joycons: false,
             swap_ab_xy: true,
         };

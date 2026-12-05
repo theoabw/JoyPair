@@ -71,6 +71,40 @@ impl ThemePreference {
     }
 }
 
+/// Which virtual controller model to expose through ViGEmBus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VirtualGamepadKind {
+    /// Standard Xbox 360 (XInput) controller for broad Windows game support.
+    #[default]
+    Xbox360,
+    /// Sony DualShock 4 with extended 6-axis gyro/accel reports for Steam Input and emulators.
+    DualShock4,
+}
+
+impl VirtualGamepadKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Xbox360 => "xbox360",
+            Self::DualShock4 => "ds4",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "xbox360" | "xbox" | "x360" | "xinput" => Some(Self::Xbox360),
+            "ds4" | "dualshock4" | "ps4" => Some(Self::DualShock4),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Xbox360 => "Xbox 360",
+            Self::DualShock4 => "DualShock 4 (Gyro)",
+        }
+    }
+}
+
 /// Settings shared by the window and the Bluetooth worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -86,8 +120,12 @@ pub struct Config {
     pub auto_pair_any: bool,
     /// Opt-in: read HID input reports from connected controllers.
     pub input_monitoring: bool,
-    /// Opt-in: expose a virtual Xbox 360 controller through ViGEmBus.
+    /// Opt-in: expose a virtual controller through ViGEmBus.
     pub virtual_gamepad: bool,
+    /// Which virtual controller model to emulate (`xbox360` or `ds4`).
+    pub virtual_gamepad_kind: VirtualGamepadKind,
+    /// Opt-in: run a local Cemuhook DSU motion server on UDP 127.0.0.1:26760.
+    pub dsu_server: bool,
     /// Present a left and right Joy-Con as one virtual gamepad.
     pub merge_joycons: bool,
     /// Swap the printed A/B and X/Y labels instead of preserving positions.
@@ -109,6 +147,8 @@ impl Default for Config {
             auto_pair_any: false,
             input_monitoring: false,
             virtual_gamepad: false,
+            virtual_gamepad_kind: VirtualGamepadKind::Xbox360,
+            dsu_server: false,
             merge_joycons: true,
             swap_ab_xy: false,
             direct_hci_sleep_on_stop: true,
@@ -152,13 +192,15 @@ impl Config {
                 .map_err(|error| format!("Couldn't create settings folder: {error}"))?;
         }
         let text = format!(
-            "mode={}\ntheme={}\nauto_repair={}\nauto_pair_any={}\ninput_monitoring={}\nvirtual_gamepad={}\nmerge_joycons={}\nswap_ab_xy={}\ndirect_hci_sleep_on_stop={}\nstart_with_windows={}\nminimize_to_tray={}\n",
+            "mode={}\ntheme={}\nauto_repair={}\nauto_pair_any={}\ninput_monitoring={}\nvirtual_gamepad={}\nvirtual_gamepad_kind={}\ndsu_server={}\nmerge_joycons={}\nswap_ab_xy={}\ndirect_hci_sleep_on_stop={}\nstart_with_windows={}\nminimize_to_tray={}\n",
             self.mode.as_str(),
             self.theme.as_str(),
             self.auto_repair,
             self.auto_pair_any,
             self.input_monitoring,
             self.virtual_gamepad,
+            self.virtual_gamepad_kind.as_str(),
+            self.dsu_server,
             self.merge_joycons,
             self.swap_ab_xy,
             self.direct_hci_sleep_on_stop,
@@ -210,6 +252,16 @@ impl Config {
                 "virtual_gamepad" => {
                     if let Some(parsed) = parse_bool(value) {
                         config.virtual_gamepad = parsed;
+                    }
+                }
+                "virtual_gamepad_kind" => {
+                    if let Some(parsed) = VirtualGamepadKind::parse(value) {
+                        config.virtual_gamepad_kind = parsed;
+                    }
+                }
+                "dsu_server" => {
+                    if let Some(parsed) = parse_bool(value) {
+                        config.dsu_server = parsed;
                     }
                 }
                 "merge_joycons" => {
@@ -267,6 +319,8 @@ mod tests {
         assert!(!config.auto_pair_any);
         assert!(!config.input_monitoring);
         assert!(!config.virtual_gamepad);
+        assert_eq!(config.virtual_gamepad_kind, VirtualGamepadKind::Xbox360);
+        assert!(!config.dsu_server);
         assert!(config.merge_joycons);
         assert!(!config.swap_ab_xy);
     }
@@ -312,6 +366,8 @@ mod tests {
             auto_pair_any: true,
             input_monitoring: true,
             virtual_gamepad: true,
+            virtual_gamepad_kind: VirtualGamepadKind::DualShock4,
+            dsu_server: true,
             merge_joycons: false,
             swap_ab_xy: true,
             direct_hci_sleep_on_stop: false,

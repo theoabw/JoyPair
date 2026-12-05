@@ -61,10 +61,11 @@ impl ControllerKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Link {
     Bluetooth,
     Usb,
+    #[default]
     Unknown,
 }
 

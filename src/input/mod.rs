@@ -4,6 +4,12 @@
 //! mapping are platform-neutral and unit-tested on every host.
 
 #[cfg_attr(not(windows), allow(dead_code))]
+pub mod ds4;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod dsu;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod imu;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod mapping;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod protocol;
@@ -20,7 +26,7 @@ pub use protocol::{
     Buttons, ControllerKind, ImuSample, Link, ParsedReport, Stick, parse_standard_report,
 };
 
-use crate::config::Config;
+use crate::config::{Config, VirtualGamepadKind};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ControllerInput {
@@ -48,6 +54,8 @@ pub struct GamepadOutput {
 pub struct InputSettings {
     pub monitoring: bool,
     pub virtual_gamepad: bool,
+    pub virtual_gamepad_kind: VirtualGamepadKind,
+    pub dsu_server: bool,
     pub merge_joycons: bool,
     pub swap_ab_xy: bool,
 }
@@ -57,6 +65,8 @@ impl Default for InputSettings {
         Self {
             monitoring: false,
             virtual_gamepad: false,
+            virtual_gamepad_kind: VirtualGamepadKind::Xbox360,
+            dsu_server: false,
             merge_joycons: true,
             swap_ab_xy: false,
         }
@@ -68,6 +78,8 @@ impl InputSettings {
         Self {
             monitoring: config.input_monitoring,
             virtual_gamepad: config.virtual_gamepad,
+            virtual_gamepad_kind: config.virtual_gamepad_kind,
+            dsu_server: config.dsu_server,
             merge_joycons: config.merge_joycons,
             swap_ab_xy: config.swap_ab_xy,
         }
@@ -79,6 +91,9 @@ pub struct InputSnapshot {
     pub supported: bool,
     pub monitoring: bool,
     pub virtual_gamepad: bool,
+    pub virtual_gamepad_kind: VirtualGamepadKind,
+    pub dsu_server: bool,
+    pub dsu_status: Option<String>,
     pub merge_joycons: bool,
     pub swap_ab_xy: bool,
     pub driver_available: bool,
@@ -94,6 +109,9 @@ impl InputSnapshot {
             supported: false,
             monitoring: settings.monitoring,
             virtual_gamepad: settings.virtual_gamepad,
+            virtual_gamepad_kind: settings.virtual_gamepad_kind,
+            dsu_server: settings.dsu_server,
+            dsu_status: None,
             merge_joycons: settings.merge_joycons,
             swap_ab_xy: settings.swap_ab_xy,
             driver_available: false,
@@ -109,6 +127,9 @@ impl InputSnapshot {
             supported: true,
             monitoring: settings.monitoring,
             virtual_gamepad: settings.virtual_gamepad,
+            virtual_gamepad_kind: settings.virtual_gamepad_kind,
+            dsu_server: settings.dsu_server,
+            dsu_status: None,
             merge_joycons: settings.merge_joycons,
             swap_ab_xy: settings.swap_ab_xy,
             driver_available: false,
@@ -246,6 +267,17 @@ impl VirtualGamepadSink {
         }
     }
 
+    pub fn dsu_status(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            self.inner.dsu_status()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     pub fn sync(
         &mut self,
         enabled: bool,
@@ -278,6 +310,8 @@ mod tests {
         let settings = InputSettings {
             monitoring: true,
             virtual_gamepad: true,
+            virtual_gamepad_kind: VirtualGamepadKind::DualShock4,
+            dsu_server: true,
             merge_joycons: false,
             swap_ab_xy: true,
         };
@@ -285,6 +319,8 @@ mod tests {
         assert!(!snapshot.supported);
         assert!(snapshot.monitoring);
         assert!(snapshot.virtual_gamepad);
+        assert_eq!(snapshot.virtual_gamepad_kind, VirtualGamepadKind::DualShock4);
+        assert!(snapshot.dsu_server);
         assert!(!snapshot.merge_joycons);
         assert!(snapshot.error.is_some());
         assert!(snapshot.controllers.is_empty());
@@ -295,6 +331,8 @@ mod tests {
         let config = Config {
             input_monitoring: true,
             virtual_gamepad: true,
+            virtual_gamepad_kind: VirtualGamepadKind::DualShock4,
+            dsu_server: true,
             merge_joycons: false,
             swap_ab_xy: true,
             ..Config::default()
@@ -302,6 +340,8 @@ mod tests {
         let settings = InputSettings::from_config(&config);
         assert!(settings.monitoring);
         assert!(settings.virtual_gamepad);
+        assert_eq!(settings.virtual_gamepad_kind, VirtualGamepadKind::DualShock4);
+        assert!(settings.dsu_server);
         assert!(!settings.merge_joycons);
         assert!(settings.swap_ab_xy);
     }
