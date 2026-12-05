@@ -20,6 +20,10 @@ JoyPair is a Rust 2024 desktop app and CLI for waking, pairing, and using Ninten
 - Preserve existing settings and pairings across upgrades. Check compatibility when changing configuration, link-key storage, or the updater.
 - Use synthetic Bluetooth addresses and sanitized logs in tests, docs, and PRs. Keep real link keys and vendor firmware binaries out of the repository. Follow the [security policy](SECURITY.md) for private vulnerability reports.
 
+## Writing style
+
+- Use em dashes sparingly in documentation, UI copy, and PR descriptions. Prefer a period or comma when it reads naturally.
+
 ## Verification
 
 - For Rust changes, run `cargo test --locked` and `cargo build --locked --bins` on the available platform. The [CI workflow](.github/workflows/ci.yml) covers Windows and Linux, including the Linux package workflow. See [Building from source](README.md#building-from-source) for prerequisites.
