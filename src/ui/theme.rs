@@ -40,6 +40,8 @@ pub(super) struct Palette {
     pub crosshair: u32,
     /// Alpha channel for soft colored badge backgrounds (0x00..=0xFF).
     pub badge_alpha: u32,
+    /// Alpha channel for colored side-glyph borders (0x00..=0xFF).
+    pub glyph_border_alpha: u32,
     /// Toggle switch knob color when unchecked.
     pub toggle_knob_off: u32,
 }
@@ -67,32 +69,34 @@ pub(super) const DARK: Palette = Palette {
     scrim: 0x0b0c0fcc,
     crosshair: 0xffffff0a,
     badge_alpha: 0x33,
+    glyph_border_alpha: 0x66,
     toggle_knob_off: 0x949ba4,
 };
 
 pub(super) const LIGHT: Palette = Palette {
-    content: 0xf5f6f8,
-    rail: 0xe6e9ef,
-    sidebar: 0xeeeff3,
-    card: 0xffffff,
-    elevated: 0xe6e8ee,
-    hover: 0xd9dde6,
-    border: 0xd4d8e1,
-    text: 0x181a20,
-    muted: 0x4e5563,
-    subtle: 0x646c7a,
-    accent: 0x4f5ae8,
-    accent_hover: 0x3f49d4,
-    green: 0x168045,
-    yellow: 0xb26a00,
-    red: 0xd12c38,
-    left: 0x0082b3,
-    right: 0xd92638,
+    content: 0xf4f5f8,
+    rail: 0xeaecef,
+    sidebar: 0xefeff4,
+    card: 0xfdfdfe,
+    elevated: 0xebedf2,
+    hover: 0xe1e4ec,
+    border: 0xe2e5ec,
+    text: 0x2c3038,
+    muted: 0x5d6572,
+    subtle: 0x7b8391,
+    accent: 0x5865f2,
+    accent_hover: 0x4752c4,
+    green: 0x238c52,
+    yellow: 0xb87314,
+    red: 0xd63c47,
+    left: 0x098ec2,
+    right: 0xe03e4d,
     white: 0xffffff,
-    row_hover: 0x0000000a,
-    scrim: 0x1113187a,
-    crosshair: 0x00000014,
-    badge_alpha: 0x1f,
+    row_hover: 0x00000008,
+    scrim: 0x181c2466,
+    crosshair: 0x00000010,
+    badge_alpha: 0x1a,
+    glyph_border_alpha: 0x38,
     toggle_knob_off: 0xffffff,
 };
 
@@ -200,7 +204,7 @@ pub(super) fn side_glyph(side: Side) -> Div {
         .rounded_md()
         .bg(rgba((color << 8) | p.badge_alpha))
         .border_1()
-        .border_color(rgba((color << 8) | 0x55))
+        .border_color(rgba((color << 8) | p.glyph_border_alpha))
         .text_color(rgb(color))
         .font_weight(FontWeight::BOLD)
         .child(letter)
