@@ -131,13 +131,35 @@ sudo hciconfig hci0 down
 sudo ./joypair-cli direct run --pair --adapter hci0
 ```
 
-## 8. Current status
+## 8. Output architecture: why ViGEmBus (Xbox 360 / DualShock 4) + DSU instead of native virtual Switch HID
+
+Because Instant Wake Mode talks to the Bluetooth adapter over inbox `WinUSB.sys` instead of Windows `bthport.sys`, Windows does not create native Nintendo Switch HID devices (`VID 057E`, `PID 2006/2007/2009`). That raises a natural question: why not emulate a native Switch HID device in Windows so Steam Input and emulators handle Joy-Cons directly?
+
+Here are the options weighed before choosing the current design:
+
+1. **Shipping a custom Windows virtual HID driver (KMDF or UMDF2 + `vhf.sys`):**
+   - Writing a VHF driver is straightforward, but Windows 11 Driver Signature Enforcement and Secure Boot require Microsoft Hardware Dev Center attestation signing (which requires a paid EV code-signing certificate and a registered business entity; individuals cannot enroll).
+   - Falling back to `bcdedit /set testsigning on` or disabling Secure Boot breaks common anti-cheat systems (Vanguard, EAC, Faceit) and is an unacceptable UX tradeoff.
+   - By contrast, `WinUSB.sys` works at $0 cost because it is already signed by Microsoft and ships inside Windows.
+2. **Piggybacking on a third-party signed generic virtual HID driver (such as `libvirtualhid`):**
+   - Modern UMDF2/VHF projects like LizardByte's `libvirtualhid` can expose custom HID descriptors on Windows 11, but while the client library is MIT, the Windows driver package and broker are under LB-SAL 1.0 and require a paid personal or commercial license for Windows virtual gamepads. That conflicts with JoyPair's $0, 100% MIT goals.
+3. **Interfacing directly with Steam / SDL (`hidapi`):**
+   - Steam Input is built on open-source SDL, which on Windows discovers Switch controllers by enumerating real `hidclass.sys` HID interfaces. It does not listen to DSU or custom local IPC.
+   - DLL injection or hooking `hidapi` inside Steam would risk anti-cheat (VAC) and antivirus flags, so it is off the table.
+4. **Chosen design: ViGEmBus (`Xbox 360` default + opt-in `DualShock 4` `DS4_REPORT_EX`) + Cemuhook DSU (`UDP 26760`):**
+   - **Xbox 360 (default):** Zero surprise for PC gamers and works with every XInput title through the free, WHQL-signed ViGEmBus driver.
+   - **Virtual DualShock 4 with Gyro (`DS4_REPORT_EX`, opt-in):** Uses the same ViGEmBus driver to submit extended 63-byte DS4 reports with monotonic 187.5 kHz timestamps and calibrated 6-axis gyro/accel (`src/input/ds4.rs`, `src/input/imu.rs`). Steam Input, SDL2/SDL3, Dolphin, Cemu, and Ryujinx all recognize it natively with working gyro. Keeping it opt-in with an explicit note about PlayStation prompts avoids confusing users who expect Xbox prompts.
+   - **Cemuhook DSU motion server (`127.0.0.1:26760`, opt-in):** Pure-Rust UDP server (`src/input/dsu.rs`, zero extra dependencies) that streams calibrated 6-axis gyro and accel to Dolphin, Cemu, Ryujinx, Yuzu, and PCSX2. It works with or without ViGEmBus, lets users keep Xbox 360 prompts while still getting emulator gyro, and exposes separate L/R motion slots when Joy-Cons are unmerged.
+5. **Future Linux note:**
+   - Linux ships `/dev/uhid` directly in the kernel at zero cost and with no driver signing barrier, so a future Linux backend can bridge Direct HCI straight into native `057E:2006`/`2007` virtual Switch HID devices for SteamOS and SDL.
+
+## 9. Current status
 
 - **Live-verified on Windows 11:**
-  - `ASUS USB-BT500 (0B05:190E)`: in-app WinUSB bind and restore (~3 s, no reboot), 4 Joy-Cons paired, simultaneous normal-button wakes in ~350-460 ms, Switch-style P1/P2 LEDs, DPAPI key storage, ViGEmBus Xbox 360 output, and built-in Windows Bluetooth preserved.
-  - `Realtek RTL8851BE (0BDA:B850)`: in-app WinUSB bind (~6.7 s) and restore, cold-boot `"RTBTCore"` v2 firmware upload from `DriverStore` (56,677 bytes), dual-Joy-Con pairing (~1.5 s), and normal-button wakes.
-  - 87/87 automated tests passing; 0 panicking `.unwrap()` calls in library/GUI production code.
+  - `ASUS USB-BT500 (0B05:190E)`: in-app WinUSB bind and restore (~3 s, no reboot), 4 Joy-Cons paired, simultaneous normal-button wakes in ~350-460 ms, Switch-style P1/P2 LEDs, DPAPI key storage, ViGEmBus output, and built-in Windows Bluetooth preserved.
+  - `Realtek RTL8851BE (0BDA:B850)`: in-app WinUSB bind (~6.7 s) and restore, cold-boot `"RTBTCore"` v2 firmware upload from `DriverStore` (56,677 bytes), dual-Joy-Con pairing (~1.5 s), and normal-button wakes (~197-214 ms).
+  - 97/97 automated tests passing (including IMU calibration, `DS4_REPORT_EX` encoding, and DSU UDP loopback); 0 panicking `.unwrap()` calls in library/GUI production code.
 - **Not yet done:**
-  - Native Linux live testing and `uinput` virtual gamepad output.
+  - Native Linux live testing and `/dev/uhid` (or `uinput`) virtual controller output.
   - Cold-boot Windows `DriverStore` firmware loaders for Intel (`0x8087`), Broadcom (`0x0A5C`), and MediaTek (`0x0E8D`).
-  - DSU motion server (UDP 26760), HD rumble, and stick/IMU calibration.
+  - HD rumble, SPI stick calibration, and custom key remapping.
