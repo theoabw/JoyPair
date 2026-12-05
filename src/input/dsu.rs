@@ -287,6 +287,7 @@ pub fn synthetic_mac(seed: &str, slot: u8) -> [u8; 6] {
 }
 
 /// Build a `DsuSlotState` from a `GamepadState`, optional calibrated IMU, and metadata.
+#[allow(clippy::too_many_arguments)]
 pub fn slot_from_gamepad(
     seed: &str,
     slot: u8,

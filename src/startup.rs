@@ -179,8 +179,55 @@ fn set_linux_autostart(enabled: bool) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("Couldn't locate JoyPair executable: {e}"))?;
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=JoyPair\nExec=\"{}\" --minimized\nX-GNOME-Autostart-enabled=true\n",
+        "[Desktop Entry]\nType=Application\nName=JoyPair\nIcon=joypair\nExec=\"{}\" --minimized\nX-GNOME-Autostart-enabled=true\n",
         exe.display()
     );
     std::fs::write(&path, entry).map_err(|e| format!("Couldn't write autostart entry: {e}"))
+}
+
+/// Ensure XDG icon and `.desktop` metadata exist under `~/.local/share/` so
+/// Wayland compositors (KDE Plasma / KWin, GNOME) match `app_id = "joypair"`
+/// and render the real JoyPair logo in the taskbar and Alt+Tab instead of a
+/// generic Wayland "W" placeholder.
+#[cfg(target_os = "linux")]
+pub fn ensure_linux_desktop_icon(icon_png: &[u8]) {
+    let Some(data_home) = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local").join("share"))
+        })
+    else {
+        return;
+    };
+
+    let icon_path = data_home
+        .join("icons")
+        .join("hicolor")
+        .join("256x256")
+        .join("apps")
+        .join("joypair.png");
+    if !icon_path.exists()
+        && let Some(parent) = icon_path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let _ = std::fs::write(&icon_path, icon_png);
+    }
+
+    let desktop_path = data_home.join("applications").join("joypair.desktop");
+    if !desktop_path.exists()
+        && let Some(parent) = desktop_path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "joypair".into());
+        let desktop = format!(
+            "[Desktop Entry]\nType=Application\nName=JoyPair\nComment=Fast normal-button wake and pairing for Nintendo Switch controllers\nExec=\"{exe}\"\nIcon={}\nStartupWMClass=joypair\nCategories=Utility;Game;\nNoDisplay=true\n",
+            icon_path.display()
+        );
+        let _ = std::fs::write(&desktop_path, desktop);
+    }
 }

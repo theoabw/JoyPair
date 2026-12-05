@@ -14,11 +14,7 @@ pub struct Logging {
 
 /// Write structured key/value events to a per-process log instead of a hidden console.
 pub fn init() -> Logging {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
-        .join("JoyPair")
-        .join("logs");
+    let base = crate::config::data_dir().join("logs");
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

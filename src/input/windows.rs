@@ -640,7 +640,12 @@ impl VirtualPads {
             return;
         }
 
-        let target_kind = settings.virtual_gamepad_kind;
+        let target_kind = match settings.virtual_gamepad_kind {
+            VirtualGamepadKind::DualShock4 => VirtualGamepadKind::DualShock4,
+            VirtualGamepadKind::Xbox360 | VirtualGamepadKind::SwitchNative => {
+                VirtualGamepadKind::Xbox360
+            }
+        };
         let desired_keys: HashSet<&str> =
             desired.iter().map(|out| out.target_key.as_str()).collect();
         self.targets.retain(|key, target| {
@@ -659,11 +664,13 @@ impl VirtualPads {
             self.labels.insert(out.target_key.clone(), out.label.clone());
             if !self.targets.contains_key(&out.target_key) {
                 let created = match target_kind {
-                    VirtualGamepadKind::Xbox360 => X360Target::connect_and_plugin()
-                        .map(VirtualTarget::Xbox360)
-                        .map_err(|error| {
-                            format!("Couldn't create a virtual Xbox 360 controller: {error}")
-                        }),
+                    VirtualGamepadKind::Xbox360 | VirtualGamepadKind::SwitchNative => {
+                        X360Target::connect_and_plugin()
+                            .map(VirtualTarget::Xbox360)
+                            .map_err(|error| {
+                                format!("Couldn't create a virtual Xbox 360 controller: {error}")
+                            })
+                    }
                     VirtualGamepadKind::DualShock4 => Ds4Target::connect_and_plugin()
                         .map(VirtualTarget::DualShock4)
                         .map_err(|error| {
