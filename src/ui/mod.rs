@@ -5,6 +5,8 @@ mod preview;
 mod settings;
 mod theme;
 #[cfg(windows)]
+mod updates;
+#[cfg(windows)]
 mod tray;
 #[cfg(target_os = "linux")]
 #[path = "tray_linux.rs"]
@@ -332,6 +334,8 @@ struct PairingApp {
     direct_log_open: bool,
     expanded_input_cards: std::collections::HashSet<String>,
     quitting: bool,
+    #[cfg(windows)]
+    updates: Option<updates::Updates>,
     #[cfg(any(windows, target_os = "linux"))]
     tray: Option<tray::Tray>,
 }
@@ -407,6 +411,8 @@ impl PairingApp {
             direct_log_open: false,
             expanded_input_cards: std::collections::HashSet::new(),
             quitting: false,
+            #[cfg(windows)]
+            updates: (!preview_mode && crate::updater::enabled()).then(updates::Updates::new),
             #[cfg(any(windows, target_os = "linux"))]
             tray: None,
         };
@@ -434,6 +440,10 @@ impl PairingApp {
                 if this
                     .update(cx, |this, cx| {
                         this.poll();
+                        #[cfg(windows)]
+                        if let Some(updates) = &mut this.updates {
+                            updates.poll();
+                        }
                         #[cfg(target_os = "linux")]
                         if this.direct_hci_snapshot.needs_relaunch && !this.quitting {
                             this.quitting = true;
@@ -1095,7 +1105,7 @@ impl PairingApp {
                     .px_2()
                     .py_3()
                     .child(self.nav_item("nav-controllers", "Controllers", View::Controllers, cx))
-                    .child(self.nav_item("nav-settings", "Settings", View::Settings, cx)),
+                    .child(self.nav_item("nav-settings", self.settings_nav_label(), View::Settings, cx)),
             )
             .child(
                 div()
@@ -1136,6 +1146,14 @@ impl PairingApp {
                             .child(format!("JoyPair {}", env!("CARGO_PKG_VERSION"))),
                     ),
             )
+    }
+
+    fn settings_nav_label(&self) -> &'static str {
+        #[cfg(windows)]
+        if self.updates.as_ref().is_some_and(updates::Updates::ready) {
+            return "Settings · Update ready";
+        }
+        "Settings"
     }
 
     fn main(&self, cx: &mut Context<Self>) -> Div {

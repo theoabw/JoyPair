@@ -37,12 +37,19 @@ jobs:
         run: cargo test --locked
 
       - name: Build release binaries
+        env:
+          JOYPAIR_RELEASE_BUILD: "1"
         run: cargo build --locked --release --bins
 
       - name: Package release archive and SHA256 checksums
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
+          $package = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq joypair
+          if ($tag -cne "v$($package.version)") {
+            throw "Release tag $tag must match Cargo.toml version $($package.version)"
+          }
           $stage = "dist/JoyPair-$tag-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/release/joypair.exe" "$stage/"

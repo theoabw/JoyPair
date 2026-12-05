@@ -67,6 +67,12 @@ Leaves your drivers completely untouched and uses the normal Windows Bluetooth s
 
 If you only have a single built-in Bluetooth adapter, you can still bind it under **Advanced**. Just keep in mind that Windows Bluetooth will be offline for other peripherals until you click **Restore Windows BT**, and Windows may occasionally ask for a reboot if `BTHUSB` refuses to unload in place.
 
+### Updating JoyPair on Windows
+
+The official Windows ZIP checks GitHub Releases in the background. When **Settings · Update ready** appears, open **Settings** and click **Restart to update** when you're done using your controllers. JoyPair verifies the ZIP, updates the executables in the extracted folder, and reopens with your existing settings and pairings. You can also use **Check for updates** in Settings.
+
+Extract the ZIP to a folder your Windows account can write to and launch `joypair.exe` from there. If you're upgrading from a version that predates **Software updates**, download and extract the current ZIP once to get the updater.
+
 ## Hardware compatibility
 
 Direct HCI is still young. Here is what has actually been tested on real hardware versus what is expected to work:
