@@ -207,6 +207,10 @@ pub enum Command {
     Pair(String),
     /// Disconnect an active Bluetooth link (puts a connected Joy-Con to sleep on Linux BlueZ).
     Disconnect(String),
+    #[cfg(target_os = "linux")]
+    DisconnectForDirectHci(Vec<String>, Sender<Result<(), String>>),
+    #[cfg(target_os = "linux")]
+    Shutdown,
     /// The caller must obtain explicit confirmation before sending this command.
     Unpair(String),
 }
@@ -221,6 +225,8 @@ pub enum Event {
 pub struct BluetoothService {
     commands: Sender<Command>,
     events: Receiver<Event>,
+    #[cfg(target_os = "linux")]
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl BluetoothService {
@@ -247,17 +253,21 @@ impl BluetoothService {
             )));
         }
         #[cfg(target_os = "linux")]
-        if let Err(error) = std::thread::Builder::new()
+        let worker = match std::thread::Builder::new()
             .name("joypair-bluetooth".into())
             .spawn({
                 let event_tx = event_tx.clone();
                 move || linux::run(command_rx, event_tx, auto_scan)
             })
         {
-            let _ = event_tx.send(Event::Error(format!(
-                "Couldn't start Linux BlueZ Bluetooth worker: {error}"
-            )));
-        }
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                let _ = event_tx.send(Event::Error(format!(
+                    "Couldn't start Linux BlueZ Bluetooth worker: {error}"
+                )));
+                None
+            }
+        };
         #[cfg(not(any(windows, target_os = "linux")))]
         {
             drop(command_rx);
@@ -266,7 +276,12 @@ impl BluetoothService {
                 "Bluetooth pairing is available on Windows and Linux.".into(),
             ));
         }
-        Self { commands, events }
+        Self {
+            commands,
+            events,
+            #[cfg(target_os = "linux")]
+            worker,
+        }
     }
 
     pub fn send(&self, command: Command) -> Result<(), String> {
@@ -340,6 +355,16 @@ pub(crate) fn hid_status(
         HidStatus::Unavailable
     } else {
         HidStatus::Unknown
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for BluetoothService {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Shutdown);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

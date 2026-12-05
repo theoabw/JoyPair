@@ -57,6 +57,7 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
     let mut busy: Option<String> = None;
     let mut scan_until: Option<Instant> = None;
     let mut pairing_deadline: Option<Instant> = None;
+    let mut pairing_adapter = None;
     let mut pause_discovery_until: Option<Instant> = None;
     let mut window_pair_attempts: HashMap<String, Instant> = HashMap::new();
     let mut started_discovery_on: Option<String> = None;
@@ -68,7 +69,7 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
     // immediately without running active BR/EDR inquiry on startup (which could
     // contend with waking Joy-Cons). Discovery only runs on "+ Pair Joy-Con" or Scan.
 
-    loop {
+    'worker: loop {
         let mut should_poll = last_poll.elapsed() >= POLL_INTERVAL;
 
         loop {
@@ -76,7 +77,25 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
                 Ok(cmd) => {
                     should_poll = true;
                     match cmd {
+                        Command::Shutdown => break 'worker,
+                        Command::DisconnectForDirectHci(ids, reply) => {
+                            let mut failures = Vec::new();
+                            for id in ids {
+                                if let Err(error) = disconnect_device(&conn, &id) {
+                                    failures.push(error);
+                                }
+                            }
+                            let result = if failures.is_empty() {
+                                Ok(())
+                            } else {
+                                Err(failures.join(" "))
+                            };
+                            let _ = reply.send(result);
+                        }
                         Command::Scan => {
+                            if pairing_deadline.is_some() {
+                                continue;
+                            }
                             match query_bluez(&conn) {
                                 Ok(state) => {
                                     if let Some(adapter_path) = state.powered_adapter_path {
@@ -98,45 +117,41 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
                             }
                         }
                         Command::BeginPairingWindow(secs) => {
-                            match query_bluez(&conn) {
-                                Ok(state) => {
-                                    if let Some(adapter_path) = state.powered_adapter_path {
-                                        window_pair_attempts.clear();
-                                        pause_discovery_until = None;
-                                        let dur = Duration::from_secs(secs.max(10));
-                                        pairing_deadline = Some(Instant::now() + dur);
-                                        // Enable kernel bondable + connectable upfront so SSP Just Works
-                                        // always bonds and sleeping Joy-Cons can page this adapter later.
-                                        if let Ok(adapter) = Proxy::new(
-                                            &conn,
-                                            "org.bluez",
-                                            adapter_path.as_str(),
-                                            "org.bluez.Adapter1",
-                                        ) {
-                                            let _ = adapter.set_property("Connectable", true);
-                                            let _ = adapter.set_property("Pairable", true);
-                                        }
-                                        if let Err(err) = start_discovery(&conn, &adapter_path) {
-                                            tracing::error!(error = %err, "BlueZ BeginPairingWindow StartDiscovery failed");
-                                            let _ = events.send(Event::Error(err));
-                                        } else {
-                                            tracing::info!(adapter = %adapter_path, secs, "Started BlueZ pairing window");
-                                            started_discovery_on = Some(adapter_path);
-                                            let _ = events.send(Event::Notice(
-                                                "Hold the small SYNC button on your Joy-Con's rail until the lights cycle.".into(),
-                                            ));
-                                        }
-                                    } else {
-                                        let _ = events.send(Event::Notice(
-                                            "Bluetooth is off or unavailable. Turn on Bluetooth in KDE/system settings first.".into(),
-                                        ));
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::error!(error = %err, "BlueZ query failed in BeginPairingWindow");
-                                    let _ = events.send(Event::Error(err));
-                                }
+                            let duration = Duration::from_secs(secs.max(10));
+                            if pairing_deadline.is_some() {
+                                pairing_deadline = Some(Instant::now() + duration);
+                                continue;
                             }
+                            let result = (|| {
+                                let adapter_path = query_bluez(&conn)?
+                                    .powered_adapter_path
+                                    .ok_or("Bluetooth is off or unavailable. Turn on Bluetooth in system settings, then try again.")?;
+                                let adapter = Proxy::new(
+                                    &conn, "org.bluez", adapter_path.as_str(), "org.bluez.Adapter1",
+                                ).map_err(|e| format!("Couldn't open BlueZ adapter: {e}"))?;
+                                let pairable = adapter.get_property::<bool>("Pairable")
+                                    .map_err(|e| format!("Couldn't read BlueZ pairable state: {e}"))?;
+                                let _ = adapter.set_property("Connectable", true);
+                                if !pairable {
+                                    adapter.set_property("Pairable", true)
+                                        .map_err(|error| format!("Couldn't enable BlueZ pairing: {error}"))?;
+                                }
+                                drop(adapter);
+                                if let Err(error) = start_discovery(&conn, &adapter_path) {
+                                    restore_pairable(&conn, Some((adapter_path, pairable)), &events);
+                                    return Err(error);
+                                }
+                                started_discovery_on = Some(adapter_path.clone());
+                                pairing_adapter = Some((adapter_path, pairable));
+                                pairing_deadline = Some(Instant::now() + duration);
+                                window_pair_attempts.clear();
+                                pause_discovery_until = None;
+                                Ok(())
+                            })();
+                            let _ = events.send(match result {
+                                Ok(()) => Event::Notice("Hold the small SYNC button on your Joy-Con's rail until the lights cycle.".into()),
+                                Err(error) => Event::Error(error),
+                            });
                         }
                         Command::CancelPairingWindow => {
                             pairing_deadline = None;
@@ -144,6 +159,7 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
                             if let Some(adapter_path) = started_discovery_on.take() {
                                 let _ = stop_discovery(&conn, &adapter_path);
                             }
+                            restore_pairable(&conn, pairing_adapter.take(), &events);
                             tracing::info!("BlueZ pairing window cancelled");
                             let _ = events.send(Event::Notice("Pairing window ended.".into()));
                         }
@@ -192,12 +208,7 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
                     }
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    if let Some(adapter_path) = started_discovery_on.take() {
-                        let _ = stop_discovery(&conn, &adapter_path);
-                    }
-                    return;
-                }
+                Err(TryRecvError::Disconnected) => break 'worker,
             }
         }
 
@@ -209,6 +220,7 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
             if let Some(adapter_path) = started_discovery_on.take() {
                 let _ = stop_discovery(&conn, &adapter_path);
             }
+            restore_pairable(&conn, pairing_adapter.take(), &events);
             let _ = events.send(Event::Notice("Pairing window ended.".into()));
             should_poll = true;
         }
@@ -255,7 +267,7 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
                         && !discovery_paused
                         && !state.discovering
                         && busy.is_none()
-                        && let Some(adapter_path) = state.powered_adapter_path.as_deref()
+                        && let Some((adapter_path, _)) = pairing_adapter.as_ref()
                         && start_discovery(&conn, adapter_path).is_ok()
                     {
                         started_discovery_on = Some(adapter_path.to_string());
@@ -355,6 +367,9 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
                             !d.paired
                                 && d.can_pair
                                 && state.live_rssi_devices.contains(&d.id)
+                                && pairing_adapter.as_ref().is_some_and(|(path, _)| {
+                                    state.device_adapters.get(&d.id) == Some(path)
+                                })
                                 && window_pair_attempts
                                     .get(&d.id)
                                     .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(10))
@@ -432,6 +447,11 @@ pub(super) fn run(commands: Receiver<Command>, events: Sender<Event>, _auto_scan
         }
 
         std::thread::sleep(Duration::from_millis(50));
+    }
+
+    restore_pairable(&conn, pairing_adapter, &events);
+    if let Some(adapter_path) = started_discovery_on {
+        let _ = stop_discovery(&conn, &adapter_path);
     }
 }
 
@@ -616,6 +636,17 @@ fn present_hidraw_bt_addresses() -> HashSet<String> {
     set
 }
 
+fn restore_pairable(conn: &Connection, original: Option<(String, bool)>, events: &Sender<Event>) {
+    if let Some((path, false)) = original
+        && let Err(error) = Proxy::new(conn, "org.bluez", path.as_str(), "org.bluez.Adapter1")
+            .and_then(|adapter| adapter.set_property("Pairable", false).map_err(Into::into))
+    {
+        let message = format!("Couldn't restore BlueZ pairable state on {path}: {error}");
+        tracing::warn!("{message}");
+        let _ = events.send(Event::Error(message));
+    }
+}
+
 fn start_discovery(conn: &Connection, adapter_path: &str) -> Result<(), String> {
     let proxy = Proxy::new(conn, "org.bluez", adapter_path, "org.bluez.Adapter1")
         .map_err(|e| format!("Couldn't open BlueZ adapter {adapter_path}: {e}"))?;
@@ -755,9 +786,15 @@ fn pair_and_connect(conn: &Connection, device_path: &str) -> Result<(), String> 
 fn disconnect_device(conn: &Connection, device_path: &str) -> Result<(), String> {
     let device = Proxy::new(conn, "org.bluez", device_path, "org.bluez.Device1")
         .map_err(|e| format!("Couldn't open BlueZ device {device_path}: {e}"))?;
-    device
-        .call::<_, _, ()>("Disconnect", &())
-        .map_err(|e| format!("BlueZ Disconnect failed: {e}"))
+    match device.call::<_, _, ()>("Disconnect", &()) {
+        Ok(()) => Ok(()),
+        Err(zbus::Error::MethodError(name, _, _))
+            if name.as_str() == "org.bluez.Error.NotConnected" =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(format!("BlueZ couldn't disconnect {device_path}: {error}")),
+    }
 }
 
 fn remove_device(conn: &Connection, device_path: &str) -> Result<(), String> {

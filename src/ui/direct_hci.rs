@@ -17,6 +17,8 @@ impl PairingApp {
         let snap = &self.direct_hci_snapshot;
         let (heading, color) = direct_hci_heading(snap);
         let busy = snap.driver_busy;
+        #[cfg(target_os = "linux")]
+        let busy = busy || self.direct_handoff.is_some();
 
         let action_button = if snap.running && snap.ready {
             if snap.pairing_mode {
@@ -235,6 +237,30 @@ impl PairingApp {
             );
         }
 
+        #[cfg(target_os = "linux")]
+        if self.direct_handoff.is_some() {
+            body.push(theme::muted("Disconnecting Joy-Cons from BlueZ…").into_any_element());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(error) = &self.direct_handoff_error {
+            body.push(
+                theme::card()
+                    .border_color(rgb(theme::palette().red))
+                    .child(theme::muted(error.clone()))
+                    .child(theme::button(
+                        "dismiss-direct-handoff-error",
+                        "Dismiss",
+                        true,
+                        theme::Tone::Secondary,
+                        cx.listener(|this, _, _, cx| {
+                            this.direct_handoff_error = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+        }
+
         let os_bt_connected: Vec<(String, String)> = self
             .state
             .snapshot
@@ -258,9 +284,12 @@ impl PairingApp {
                 .map(|(_, name)| name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
+            #[cfg(target_os = "linux")]
             let os_bt_ids: Vec<String> = os_bt_connected.iter().map(|(id, _)| id.clone()).collect();
             let can_pair_direct =
                 snap.running && snap.ready && snap.pairing_seconds_left.is_none();
+            #[cfg(target_os = "linux")]
+            let can_pair_direct = can_pair_direct && self.direct_handoff.is_none();
             let mut card_actions = div().flex().items_center().flex_wrap().gap_2();
             if can_pair_direct {
                 card_actions = card_actions.child(theme::button(
@@ -269,16 +298,20 @@ impl PairingApp {
                     true,
                     theme::Tone::Primary,
                     cx.listener(move |this, _, _, cx| {
-                        // On Linux, cleanly disconnect the old BlueZ links first so
-                        // hid-nintendo doesn't hold ghost hidraw devices during re-pairing.
                         #[cfg(target_os = "linux")]
-                        for id in &os_bt_ids {
-                            let _ = this
-                                .backend
-                                .send(crate::bluetooth::Command::Disconnect(id.clone()));
+                        {
+                            let (send, receive) = std::sync::mpsc::channel();
+                            this.direct_handoff_error = None;
+                            let command = crate::bluetooth::Command::DisconnectForDirectHci(
+                                os_bt_ids.clone(),
+                                send,
+                            );
+                            match this.backend.send(command) {
+                                Ok(()) => this.direct_handoff = Some(receive),
+                                Err(error) => this.direct_handoff_error = Some(error),
+                            }
                         }
                         #[cfg(not(target_os = "linux"))]
-                        let _ = &os_bt_ids;
                         this.direct_hci.begin_pairing_window(60);
                         cx.notify();
                     }),

@@ -304,6 +304,10 @@ struct PairingApp {
     input_snapshot: InputSnapshot,
     direct_hci: DirectHciService,
     direct_hci_snapshot: DirectHciSnapshot,
+    #[cfg(target_os = "linux")]
+    direct_handoff: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    #[cfg(target_os = "linux")]
+    direct_handoff_error: Option<String>,
     selected_direct_adapter_id: Option<String>,
     pending_direct_bind: Option<AdapterInfo>,
     direct_advanced_open: bool,
@@ -370,6 +374,10 @@ impl PairingApp {
             input_snapshot: InputSnapshot::empty(input_settings),
             direct_hci: DirectHciService::start(input_settings),
             direct_hci_snapshot: DirectHciSnapshot::initial(input_settings),
+            #[cfg(target_os = "linux")]
+            direct_handoff: None,
+            #[cfg(target_os = "linux")]
+            direct_handoff_error: None,
             selected_direct_adapter_id: None,
             pending_direct_bind: None,
             direct_advanced_open: false,
@@ -512,6 +520,33 @@ impl PairingApp {
         self.input_snapshot = self.input.snapshot();
         let was_driver_busy = self.direct_hci_snapshot.driver_busy;
         self.direct_hci_snapshot = self.direct_hci.snapshot();
+        #[cfg(target_os = "linux")]
+        if let Some(reply) = &self.direct_handoff {
+            use std::sync::mpsc::TryRecvError;
+
+            let result = match reply.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err(
+                    "BlueZ worker stopped during the controller handoff.".into(),
+                )),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.direct_handoff = None;
+                if self.settings.config.mode == AppMode::DirectHci {
+                    match result {
+                        Ok(()) if self.direct_hci_snapshot.ready => {
+                            self.direct_hci.begin_pairing_window(60);
+                        }
+                        Ok(()) => {
+                            self.direct_handoff_error =
+                                Some("Instant Wake stopped before pairing could start.".into());
+                        }
+                        Err(error) => self.direct_handoff_error = Some(error),
+                    }
+                }
+            }
+        }
         if was_driver_busy && !self.direct_hci_snapshot.driver_busy {
             self.input.rescan();
         }

@@ -372,13 +372,8 @@ fn run_privileged_direct_setup(
         return Err(format!("Invalid Linux HCI adapter name '{hci_name}'."));
     }
 
+    // Install the required capability before interrupting Bluetooth connections.
     let mut notes = Vec::new();
-
-    // 1. Power off target HCI adapter so BlueZ releases it for HCI_CHANNEL_USER.
-    let bt_msg = run_btmgmt_power(hci_name, false)?;
-    notes.push(bt_msg);
-
-    // 2. Grant CAP_NET_ADMIN to the JoyPair binary (and sibling joypair / joypair-cli).
     let exe = match target_exe {
         Some(p) => p.to_path_buf(),
         None => std::env::current_exe()
@@ -396,12 +391,13 @@ fn run_privileged_direct_setup(
     }
     notes.push("Granted CAP_NET_ADMIN to JoyPair.".into());
 
-    // 3. Configure /dev/uhid, /dev/uinput & Nintendo hidraw udev rules + immediate ACL access.
-    match run_privileged_udev_setup(uid, Some(&exe)) {
+    // Configure virtual input permissions while the adapter is still available to BlueZ.
+    match run_privileged_udev_setup(uid, None) {
         Ok(msg) => notes.push(msg),
         Err(err) => notes.push(format!("Warning: {err}")),
     }
 
+    notes.push(run_btmgmt_power(hci_name, false)?);
     Ok(notes.join(" "))
 }
 
