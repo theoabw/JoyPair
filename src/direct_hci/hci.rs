@@ -60,6 +60,7 @@ pub const OPCODE_SET_CONNECTION_ENCRYPTION: u16 = 0x0413;
 pub const OPCODE_IO_CAPABILITY_REQUEST_REPLY: u16 = 0x042B;
 pub const OPCODE_USER_CONFIRMATION_REQUEST_REPLY: u16 = 0x042C;
 
+pub const OPCODE_SWITCH_ROLE: u16 = 0x080B;
 pub const OPCODE_WRITE_LINK_POLICY_SETTINGS: u16 = 0x080D;
 pub const OPCODE_WRITE_DEFAULT_LINK_POLICY_SETTINGS: u16 = 0x080F;
 
@@ -84,7 +85,10 @@ pub const EVT_AUTHENTICATION_COMPLETE: u8 = 0x06;
 pub const EVT_ENCRYPTION_CHANGE: u8 = 0x08;
 pub const EVT_COMMAND_COMPLETE: u8 = 0x0E;
 pub const EVT_COMMAND_STATUS: u8 = 0x0F;
+pub const EVT_HARDWARE_ERROR: u8 = 0x10;
+pub const EVT_ROLE_CHANGE: u8 = 0x12;
 pub const EVT_NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
+pub const EVT_MODE_CHANGE: u8 = 0x14;
 pub const EVT_LINK_KEY_REQUEST: u8 = 0x17;
 pub const EVT_LINK_KEY_NOTIFICATION: u8 = 0x18;
 pub const EVT_INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
@@ -139,6 +143,9 @@ struct Connection {
     left_calibration: Option<StickCalibration>,
     right_calibration: Option<StickCalibration>,
     imu_calibration: Option<ImuCalibration>,
+    /// Whether we have requested a post-setup role switch to Master so multiple
+    /// incoming Joy-Cons share one piconet instead of Dual-Slave Scatternet.
+    role_switch_requested: bool,
     /// Unacknowledged host-to-controller ACL TX packets on this handle, tracked
     /// via `EVT_NUMBER_OF_COMPLETED_PACKETS` (0x13) so rumble bursts never
     /// overflow small adapter USB Bulk OUT FIFOs (e.g. RTL8761B).
@@ -177,6 +184,7 @@ impl Connection {
             left_calibration: None,
             right_calibration: None,
             imu_calibration: None,
+            role_switch_requested: outgoing,
             in_flight_acl: 0,
             last_acl_tx_at: None,
         }
@@ -518,6 +526,28 @@ impl HciHost {
         Ok(())
     }
 
+    /// Proactively disconnect a controller whose link has gone completely silent
+    /// (e.g. wedged in a 30-second LMP timeout) so it can re-page immediately.
+    pub fn disconnect_addr(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        addr: BdAddr,
+    ) -> Result<bool, String> {
+        let Some(handle) = self
+            .connections
+            .values()
+            .find(|c| c.addr == addr)
+            .map(|c| c.handle)
+        else {
+            return Ok(false);
+        };
+        let mut p = [0u8; 3];
+        p[0..2].copy_from_slice(&handle.to_le_bytes());
+        p[2] = 0x13; // Remote User Terminated Connection
+        transport.send_cmd(OPCODE_DISCONNECT, &p)?;
+        Ok(true)
+    }
+
     /// Send Joy-Con sleep (`0x06 0x00`) to all currently connected controllers.
     pub fn sleep_all(&mut self, transport: &mut dyn HciTransport) -> Result<usize, String> {
         let handles: Vec<u16> = self
@@ -677,6 +707,30 @@ impl HciHost {
             EVT_USER_CONFIRMATION_REQUEST => self.handle_user_confirm_request(transport, params)?,
             EVT_AUTHENTICATION_COMPLETE => self.handle_auth_complete(transport, params)?,
             EVT_ENCRYPTION_CHANGE => self.handle_encryption_change(transport, params)?,
+            EVT_HARDWARE_ERROR if !params.is_empty() => {
+                self.events.push_back(DirectHciEvent::Log(format!(
+                    "HCI Hardware Error: code=0x{:02X}",
+                    params[0]
+                )));
+            }
+            EVT_ROLE_CHANGE if params.len() >= 8 => {
+                let status = params[0];
+                let mut le = [0u8; 6];
+                le.copy_from_slice(&params[1..7]);
+                let addr = BdAddr::from_le_bytes(le);
+                let role = if params[7] == 0x00 { "Master" } else { "Slave" };
+                self.events.push_back(DirectHciEvent::Log(format!(
+                    "Role change for {addr}: {role} (status=0x{status:02X})"
+                )));
+            }
+            EVT_MODE_CHANGE if params.len() >= 6 => {
+                let status = params[0];
+                let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
+                let mode = params[3];
+                self.events.push_back(DirectHciEvent::Log(format!(
+                    "Mode change on h=0x{handle:04X}: mode=0x{mode:02X} (status=0x{status:02X})"
+                )));
+            }
             EVT_NUMBER_OF_COMPLETED_PACKETS => self.handle_num_completed_packets(params),
             _ => {}
         }
@@ -1571,6 +1625,36 @@ impl HciHost {
                     conn.inflight_subcmd = Some((subcmd, args, now, 1));
                 }
             }
+        }
+
+        // Once an incoming controller finishes its Joy-Con setup sequence,
+        // switch the host to Master (allowing Role Switch only, Sniff still off)
+        // so two Joy-Cons share one piconet instead of Dual-Slave Scatternet,
+        // which causes LMP 0x22 timeouts on RTL8761B dongles.
+        let role_switch_targets: Vec<(u16, BdAddr)> = self
+            .connections
+            .values()
+            .filter(|c| {
+                c.hid_ready
+                    && !c.role_switch_requested
+                    && c.setup_queue.is_empty()
+                    && c.inflight_subcmd.is_none()
+            })
+            .map(|c| (c.handle, c.addr))
+            .collect();
+        for (handle, addr) in role_switch_targets {
+            if let Some(conn) = self.connections.get_mut(&handle) {
+                conn.role_switch_requested = true;
+            }
+            // Bit 0 = Enable Role Switch (Sniff/Hold/Park remain disabled).
+            let mut lp = [0u8; 4];
+            lp[0..2].copy_from_slice(&handle.to_le_bytes());
+            lp[2..4].copy_from_slice(&0x0001u16.to_le_bytes());
+            transport.send_cmd(OPCODE_WRITE_LINK_POLICY_SETTINGS, &lp)?;
+            let mut sr = [0u8; 7];
+            sr[0..6].copy_from_slice(&addr.to_le_bytes());
+            sr[6] = 0x00; // Become Master
+            transport.send_cmd(OPCODE_SWITCH_ROLE, &sr)?;
         }
 
         // Once all active controllers have completed their setup queue, resume

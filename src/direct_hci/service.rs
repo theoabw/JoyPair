@@ -25,6 +25,10 @@ const MAX_LOG_LINES: usize = 32;
 // Full input reports normally arrive around 60 Hz. Allow short radio gaps
 // while releasing stale controls sooner than the Bluetooth link timeout.
 const INPUT_REPORT_TIMEOUT: Duration = Duration::from_millis(250);
+// If a controller stops sending reports for 2 seconds, its link is wedged
+// (e.g. a 30-second LMP Response Timeout). Proactively disconnect so the
+// Joy-Con can re-page in ~210 ms instead of hanging for 30 seconds.
+const DEAD_LINK_TIMEOUT: Duration = Duration::from_secs(2);
 const RUMBLE_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 fn release_stale_inputs(
@@ -310,6 +314,9 @@ struct ActiveSession {
     pairing_deadline: Option<Instant>,
     live: BTreeMap<BdAddr, ControllerInput>,
     last_reports: HashMap<BdAddr, Instant>,
+    /// Tracks when a controller first went silent after releasing stale input
+    /// so we can proactively disconnect a wedged link at `DEAD_LINK_TIMEOUT`.
+    silent_since: HashMap<BdAddr, Instant>,
     pending_rumble: BTreeMap<BdAddr, RumbleMotors>,
     rumble_retry_at: Instant,
     reconnect_ms: HashMap<BdAddr, u32>,
@@ -517,6 +524,7 @@ impl WorkerState {
             pairing_deadline: None,
             live: BTreeMap::new(),
             last_reports: HashMap::new(),
+            silent_since: HashMap::new(),
             pending_rumble: BTreeMap::new(),
             rumble_retry_at: Instant::now(),
             reconnect_ms: HashMap::new(),
@@ -1090,6 +1098,7 @@ impl WorkerState {
                     #[cfg(target_os = "linux")]
                     session.hid_connections.remove(&addr);
                     session.last_reports.remove(&addr);
+                    session.silent_since.remove(&addr);
                     session.pending_rumble.remove(&addr);
                     let controller = session.live.remove(&addr);
                     let label = controller.map_or("Controller", |input| input.kind.label());
@@ -1116,6 +1125,7 @@ impl WorkerState {
                     entry.kind = kind;
                     apply_parsed_report(entry, report);
                     session.last_reports.insert(addr, now);
+                    session.silent_since.remove(&addr);
                     pads_dirty = true;
                 }
                 DirectHciEvent::RawHidReport { addr, kind, report } => {
@@ -1169,6 +1179,28 @@ impl WorkerState {
             now,
             &mut logs_to_push,
         );
+        if released_input {
+            for &addr in session.live.keys() {
+                if !session.last_reports.contains_key(&addr) {
+                    session.silent_since.entry(addr).or_insert(now);
+                }
+            }
+        }
+        let wedged_addrs: Vec<BdAddr> = session
+            .silent_since
+            .iter()
+            .filter(|(_, since)| now.duration_since(**since) >= DEAD_LINK_TIMEOUT)
+            .map(|(&addr, _)| addr)
+            .collect();
+        for addr in wedged_addrs {
+            session.silent_since.remove(&addr);
+            if session.host.disconnect_addr(session.transport.as_mut(), addr).unwrap_or(false) {
+                logs_to_push.push(format!(
+                    "Link silent for >{} s on {addr}; disconnecting so it can reconnect cleanly.",
+                    DEAD_LINK_TIMEOUT.as_secs()
+                ));
+            }
+        }
         let has_live = !session.live.is_empty();
 
         if let Some(notice) = new_notice {
