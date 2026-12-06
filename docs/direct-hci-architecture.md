@@ -30,8 +30,8 @@ Testing on the built-in Realtek RTL8851BE (`0BDA:B850`) and ASUS USB-BT500 (`0B0
 
 1. **Accept incoming connections as Slave (`HCI_Accept_Connection_Request`, `role = 0x01`).** Avoids the baseband Role Switch that stalls the Joy-Con between `HID-Control` and `HID-Interrupt`.
 2. **Disable Sniff Mode and Role Switch in Link Policy (`0x0000`).** Set both `Write_Default_Link_Policy_Settings(0x0000)` and per-handle `Write_Link_Policy_Settings(0x0000)`. This stops mid-handshake Sniff mode changes and key refreshes during the ~130 ms Control-to-Interrupt window.
-3. **Run passive, spec-compliant Interlaced Page Scan when idle.** Use `Write_Page_Scan_Type(0x01)` and `Write_Page_Scan_Activity(interval = 0x0080, window = 0x0024)` (80 ms interval, 22.5 ms window, satisfying `window <= interval / 2`). Do not run outgoing host paging or inquiry while waiting for wakes, because a sleeping Joy-Con is in Page Mode and outgoing scans starve the local Page Scan receiver.
-4. **Wait passively for incoming `HID-Interrupt` (`PSM 0x0013`), with a 500 ms stall disconnect.** Do not proactively send `PSM 0x0013` from the host on an incoming wake (Joy-Con firmware ignores it). Normal wakes open `PSM 0x0013` in 60-90 ms. If a dual-controller simultaneous wake occasionally causes a Joy-Con to stall after `HID-Control`, disconnecting the wedged ACL handle at 500 ms lets it re-page immediately (~0.9 s total instead of waiting 10 seconds for its internal timeout).
+3. **Run passive, spec-compliant Interlaced Page Scan when idle, and pause it while playing.** Use `Write_Page_Scan_Type(0x01)` and `Write_Page_Scan_Activity(interval = 0x0080, window = 0x0024)` (80 ms interval, 22.5 ms window, satisfying `window <= interval / 2`) while waiting for wakes. Once all paired controllers are connected, JoyPair disables Page Scan (`0x00`) so the radio spends 100% of its airtime on active links (and uses a light ~3.5% standard scan when 2+ controllers are playing with others still sleeping), restoring Fast Interlaced Page Scan immediately on disconnect, sleep, or pairing. Combined with `link_policy = 0x0000` (no Sniff mode or Role Switch) and no OS background BLE/discovery scans sharing the antenna, this gives Direct HCI noticeably stronger link resilience and usable range than stock Windows Bluetooth on both integrated adapters and USB dongles.
+4. **Wait passively for incoming `HID-Interrupt` (`PSM 0x0013`), with bounded retries and recovery.** Do not proactively send `PSM 0x0013` from the host on an incoming wake (Joy-Con firmware ignores it). Normal wakes open `PSM 0x0013` in 60-90 ms. If a dual-controller simultaneous wake occasionally stalls after `HID-Control`, disconnecting the wedged ACL handle at 500 ms lets it re-page immediately (~0.9 s total instead of waiting 10 seconds for its internal timeout). During play, JoyPair sets a 100 ms `Write_Automatic_Flush_Timeout`, gates outbound rumble with `EVT_NUMBER_OF_COMPLETED_PACKETS` flow control, proactively disconnects silent links at 2 seconds, and issues an automatic `HCI_Reset` if multiple links hang simultaneously so controllers can wake right back up.
 
 Other Joy-Con protocol notes verified via `0x21` ACKs:
 
@@ -57,8 +57,8 @@ flowchart TD
     end
 
     subgraph Input["JoyPair Input Pipeline (src/input/)"]
-        Proto["protocol.rs\n(0x30 parser, buttons, sticks, battery, IMU)"]
-        Sink["VirtualGamepadSink\n(ViGEmBus Xbox 360 on Windows)"]
+        Proto["protocol.rs\n(0x30 parser, 3-sample IMU avg, stick & IMU SPI cal)"]
+        Sink["VirtualGamepadSink\n(ViGEmBus Xbox 360/DS4, DSU, Linux UHID/uinput)"]
     end
 
     WinUSB --> FW
@@ -73,14 +73,14 @@ flowchart TD
 ### Modules
 
 - `src/direct_hci/mod.rs`: `HciTransport` trait, `BdAddr`, redacted `LinkKey` (never printed in `Debug` or `Display`), `AdapterInfo`, `DirectHciEvent`, and cross-platform adapter helpers.
-- `src/direct_hci/hci.rs`: `HciHost` state machine implementing the four protocol rules, standard `HCI_Inquiry (0x0401)` with Struct-of-Arrays multi-device parsing, SSP Just Works, `0x02` Device Info identification, ACK-driven setup queue with retries, Switch-style P1-P4 player LEDs, early-ACL race buffering, 500 ms `HID-Interrupt` stall recovery, and `0x06 0x00` sleep-on-exit.
+- `src/direct_hci/hci.rs`: `HciHost` state machine implementing the four protocol rules, dynamic Page Scan (`Pairing`/`FastWake`/`LightWake`/`Playing`), standard `HCI_Inquiry (0x0401)` with Struct-of-Arrays multi-device parsing, SSP Just Works, `0x02` Device Info identification, ACK-driven setup queue with retries (including factory/user SPI stick and IMU calibration reads), `EVT_NUMBER_OF_COMPLETED_PACKETS` ACL TX flow control, 100 ms Automatic Flush Timeout, Switch-style P1-P4 player LEDs, early-ACL race buffering, stale-handle eviction, 500 ms `HID-Interrupt` stall recovery, and `0x06 0x00` sleep-on-exit.
 - `src/direct_hci/l2cap.rs`: ACL fragmentation/reassembly (ignoring Broadcom 0-length continuation packets), L2CAP signaling (`PSM 0x0011` and `0x0013`), 50-byte L2CAP HID `OUTPUT 0x01` framing (`0xA2` + 49 bytes), and `0x21`/`0x30` parsing.
 - `src/direct_hci/store.rs`: Per-adapter link-key storage (`%LOCALAPPDATA%\JoyPair\direct-hci\keys_<MAC>.bin` on Windows with DPAPI encryption, `$XDG_DATA_HOME/joypair/direct-hci/keys_<MAC>.bin` with `0600` permissions on Linux).
-- `src/direct_hci/firmware.rs`: Warm-boot check and local Windows `DriverStore` firmware loader for Realtek v1 (`"Realtech"`) and v2 (`"RTBTCore"`) `.bin`/`.dat` patch files. Rejects non-patch files like `.dll`s.
+- `src/direct_hci/firmware.rs`: Warm-boot check and local Windows `DriverStore` firmware loader for Realtek v1 (`"Realtech"`) and v2 (`"RTBTCore"`) patch files (`.bin`, `.dat`, and Realtek OEM `.dll` patch containers verified by their 8-byte header magic). Windows PE `.dll`s (`MZ`) are rejected and never uploaded.
 - `src/direct_hci/driver_winusb.rs`: In-app Windows inbox `WinUSB.sys` bind and 1-click **Restore Windows BT** using `SetupDi` + `DiInstallDevice`, with rollback backup of `ClassGUID` and `LowerFilters`, `DeviceInterfaceGUIDs` setup, one-shot UAC elevation (`--direct-driver-op`), and an 8-second timeout on `pnputil /disable-device`.
-- `src/direct_hci/transport_winusb.rs`: Windows `WinUSB.sys` transport with per-pipe `OVERLAPPED` I/O, `DeviceInterfaceGUIDs` path resolution, and `GUID_DEVCLASS_BLUETOOTH` enumeration so standby radios on multi-adapter PCs still appear.
+- `src/direct_hci/transport_winusb.rs`: Windows `WinUSB.sys` transport with per-pipe `OVERLAPPED` I/O, `AUTO_CLEAR_STALL`, pipe-reset and ACL framing-desync recovery, `THREAD_PRIORITY_ABOVE_NORMAL` ACL reader thread, `DeviceInterfaceGUIDs` path resolution, and `GUID_DEVCLASS_BLUETOOTH` enumeration so standby radios on multi-adapter PCs still appear.
 - `src/direct_hci/transport_linux.rs`: Linux `AF_BLUETOOTH` + `BTPROTO_HCI` + `HCI_CHANNEL_USER` socket transport and `/sys/class/bluetooth/hci*` enumerator.
-- `src/direct_hci/service.rs`: Background worker managing auto-start on launch, replug recovery, the 60-second **+ Pair Joy-Con** window, and `VirtualGamepadSink`.
+- `src/direct_hci/service.rs`: Background worker managing auto-start on launch, idle adapter hot-plug refresh, 2-second dead-link disconnect and simultaneous-hang `HCI_Reset` recovery, the 60-second **+ Pair Joy-Con** window, cross-adapter stale-key cleanup, and `VirtualGamepadSink`.
 
 ## 5. Cold-boot firmware without shipping blobs
 
@@ -90,7 +90,7 @@ On Windows, when a Bluetooth USB adapter is bound to `WinUSB.sys` across a full 
 
 1. `firmware.rs` runs `HCI_Read_Local_Version_Information` first. If RAM firmware is already active (non-ROM LMP subversion), it skips uploading.
 2. ROM-complete dongles (such as CSR8510) need no upload and pass straight through.
-3. For Realtek adapters (`VID 0x0BDA`, plus rebranded Realtek dongles like ASUS USB-BT500 `0B05:190E` and TP-Link UB500 `2357:0604`), `firmware.rs` scans the user's own installed Windows `%SystemRoot%\System32\DriverStore\FileRepository` (and `System32\drivers`) for matching `.bin`/`.dat` patch files. It supports both Realtek v1 (`"Realtech"`) and v2 (`"RTBTCore"`, used by RTL8851B/RTL8852B) containers and uploads the extracted patch via HCI vendor command `0xFC20`. Unrecognized files (such as Windows PE `.dll`s) are rejected and never uploaded.
+3. For Realtek adapters (`VID 0x0BDA`, plus rebranded Realtek dongles like ASUS USB-BT500 `0B05:190E` and TP-Link UB500 `2357:0604`), `firmware.rs` scans the user's own installed Windows `%SystemRoot%\System32\DriverStore\FileRepository` (and `System32\drivers`) for matching `.bin`/`.dat` files and Realtek OEM `.dll` patch containers (such as `rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dll`). It verifies the 8-byte Realtek v1 (`"Realtech"`) or v2 (`"RTBTCore"`, used by RTL8851B/RTL8852B) container magic before accepting any patch file and uploads the extracted patch via HCI vendor command `0xFC20`. Unrecognized files (such as Windows PE `.dll`s starting with `MZ`) are rejected and never uploaded.
 
 ## 6. Hardware safety and compatibility
 
@@ -105,7 +105,7 @@ Binding an adapter to `WinUSB.sys` on Windows (or claiming `HCI_CHANNEL_USER` on
 | Built-in Realtek RTL8851BE (`0BDA:B850`), Windows | Verified (~1.5 s dual pair, fast wakes) | Verified (`RTBTCore` v2 `DriverStore` loader) | Tested |
 | Built-in Realtek (`0BDA:4853`), Linux (Arch + KDE Plasma 6 Wayland, BlueZ 5.88) | Verified (BlueZ `+ Pair Joy-Con`, `fast-connectable` normal-button wakes, `hid-nintendo` + `/dev/hidraw`, `/dev/uinput` Xbox 360, `/dev/uhid` DS4 + Motion Sensors) | Verified (`btusb`) | Tested (recommended on single-adapter Linux) |
 | ASUS USB-BT500 (`0B05:190E`), Linux (`HCI_CHANNEL_USER`) | Verified (one-click Polkit setup, zero-prompt reclaim across restarts, built-in `hci0` untouched) | Verified (`btusb`) | Tested (recommended on 2+ adapter Linux) |
-| Other Realtek USB (`0BDA:*`, TP-Link UB500) and ROM dongles (CSR8510 / Barrot), Windows | Supported | Supported (v1/v2 `.bin`/`.dat` or ROM) | Untested, expected to work |
+| Other Realtek USB (`0BDA:*`, TP-Link UB500) and ROM dongles (CSR8510 / Barrot), Windows | Supported | Supported (v1/v2 `.bin`/`.dat` or OEM `.dll` patch containers, or ROM) | Untested, expected to work |
 | Intel (`8087:*`), Broadcom (`0A5C:*`), MediaTek (`0E8D:*`), Windows | Expected to work | Cold-boot firmware upload not implemented yet | Experimental |
 
 ## 7. CLI usage
@@ -164,13 +164,12 @@ Here are the options weighed before choosing the current design:
 ## 9. Current status
 
 - **Live-verified on Windows 11:**
-  - `ASUS USB-BT500 (0B05:190E)`: in-app WinUSB bind and restore (~3 s, no reboot), 4 Joy-Cons paired, simultaneous normal-button wakes in ~350-460 ms, Switch-style P1/P2 LEDs, DPAPI key storage, ViGEmBus output, and built-in Windows Bluetooth preserved.
-  - `Realtek RTL8851BE (0BDA:B850)`: in-app WinUSB bind (~6.7 s) and restore, cold-boot `"RTBTCore"` v2 firmware upload from `DriverStore` (56,677 bytes), dual-Joy-Con pairing (~1.5 s), and normal-button wakes (~197-214 ms).
+  - `ASUS USB-BT500 (0B05:190E)`: in-app WinUSB bind and restore (~3 s, no reboot), Realtek `"Realtech"` DriverStore patch upload (`lmp_subver=0x43B2`), 4 Joy-Cons paired, normal-button wakes in ~280-460 ms, Switch-style P1/P2 LEDs, DPAPI key storage, ViGEmBus Xbox 360 / DualShock 4 + DSU output, automatic `HCI_Reset` recovery on baseband hang (~243 ms), and built-in Windows Bluetooth preserved.
+  - `Realtek RTL8851BE (0BDA:B850)`: in-app WinUSB bind (~6.7 s) and restore, cold-boot `"RTBTCore"` v2 firmware upload from `DriverStore` (56,677 bytes), dual-Joy-Con pairing (~1.5 s), normal-button wakes (~197-214 ms), and noticeably better range and obstacle tolerance than stock Windows Bluetooth.
 - **Live-verified on Linux (Arch Linux, kernel `7.3.6-arch1-2`, KDE Plasma 6 Wayland, BlueZ 5.88):**
   - Native Wayland GPUI rendering, KDE dark/light theme sync, XDG paths & desktop icon, single-instance lock, and pure-Rust KDE `StatusNotifierItem` system tray.
   - Built-in Realtek (`0BDA:4853`) in Standard Bluetooth (BlueZ) mode: 60-second `+ Pair Joy-Con` auto-pairing (`Bonded`, `Trusted`, `WakeAllowed`, `Connectable`), `fast-connectable` (Interlaced Fast Page Scan) normal-button wakes, one-click Disconnect, `/dev/hidraw` `uaccess` udev rules + live `0x30` input/IMU preview, `/dev/uinput` Xbox 360, `/dev/uhid` DualShock 4 + `hid-playstation` Motion Sensors, and Cemuhook DSU.
   - External `ASUS USB-BT500 (0B05:190E)` in Direct HCI mode: automatic 2-adapter detection & recommendation, one-click Polkit setup (`setcap cap_net_admin=ep` + `70-joypair.rules` + `joypair.conf`), zero-prompt reclaim across restarts, and built-in `hci0` untouched on BlueZ.
-  - 103/103 automated tests passing; 0 compiler/clippy warnings.
 - **Not yet done:**
   - Cold-boot Windows `DriverStore` firmware loaders for Intel (`0x8087`), Broadcom (`0x0A5C`), and MediaTek (`0x0E8D`).
-  - SPI stick calibration and custom key remapping (Windows ViGEmBus also remains 2-motor rumble; raw HD Rumble waveforms pass through on Linux `/dev/uhid` Native Joy-Con and BlueZ `hid-nintendo`).
+  - Custom key remapping (Windows ViGEmBus also remains 2-motor rumble; raw HD Rumble waveforms pass through on Linux `/dev/uhid` Native Joy-Con and BlueZ `hid-nintendo`).
