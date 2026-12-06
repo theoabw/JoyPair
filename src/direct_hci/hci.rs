@@ -60,7 +60,6 @@ pub const OPCODE_SET_CONNECTION_ENCRYPTION: u16 = 0x0413;
 pub const OPCODE_IO_CAPABILITY_REQUEST_REPLY: u16 = 0x042B;
 pub const OPCODE_USER_CONFIRMATION_REQUEST_REPLY: u16 = 0x042C;
 
-pub const OPCODE_SWITCH_ROLE: u16 = 0x080B;
 pub const OPCODE_WRITE_LINK_POLICY_SETTINGS: u16 = 0x080D;
 pub const OPCODE_WRITE_DEFAULT_LINK_POLICY_SETTINGS: u16 = 0x080F;
 
@@ -143,9 +142,6 @@ struct Connection {
     left_calibration: Option<StickCalibration>,
     right_calibration: Option<StickCalibration>,
     imu_calibration: Option<ImuCalibration>,
-    /// Whether we have requested a post-setup role switch to Master so multiple
-    /// incoming Joy-Cons share one piconet instead of Dual-Slave Scatternet.
-    role_switch_requested: bool,
     /// Unacknowledged host-to-controller ACL TX packets on this handle, tracked
     /// via `EVT_NUMBER_OF_COMPLETED_PACKETS` (0x13) so rumble bursts never
     /// overflow small adapter USB Bulk OUT FIFOs (e.g. RTL8761B).
@@ -184,7 +180,6 @@ impl Connection {
             left_calibration: None,
             right_calibration: None,
             imu_calibration: None,
-            role_switch_requested: outgoing,
             in_flight_acl: 0,
             last_acl_tx_at: None,
         }
@@ -1625,36 +1620,6 @@ impl HciHost {
                     conn.inflight_subcmd = Some((subcmd, args, now, 1));
                 }
             }
-        }
-
-        // Once an incoming controller finishes its Joy-Con setup sequence,
-        // switch the host to Master (allowing Role Switch only, Sniff still off)
-        // so two Joy-Cons share one piconet instead of Dual-Slave Scatternet,
-        // which causes LMP 0x22 timeouts on RTL8761B dongles.
-        let role_switch_targets: Vec<(u16, BdAddr)> = self
-            .connections
-            .values()
-            .filter(|c| {
-                c.hid_ready
-                    && !c.role_switch_requested
-                    && c.setup_queue.is_empty()
-                    && c.inflight_subcmd.is_none()
-            })
-            .map(|c| (c.handle, c.addr))
-            .collect();
-        for (handle, addr) in role_switch_targets {
-            if let Some(conn) = self.connections.get_mut(&handle) {
-                conn.role_switch_requested = true;
-            }
-            // Bit 0 = Enable Role Switch (Sniff/Hold/Park remain disabled).
-            let mut lp = [0u8; 4];
-            lp[0..2].copy_from_slice(&handle.to_le_bytes());
-            lp[2..4].copy_from_slice(&0x0001u16.to_le_bytes());
-            transport.send_cmd(OPCODE_WRITE_LINK_POLICY_SETTINGS, &lp)?;
-            let mut sr = [0u8; 7];
-            sr[0..6].copy_from_slice(&addr.to_le_bytes());
-            sr[6] = 0x00; // Become Master
-            transport.send_cmd(OPCODE_SWITCH_ROLE, &sr)?;
         }
 
         // Once all active controllers have completed their setup queue, resume
