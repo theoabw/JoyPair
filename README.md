@@ -64,7 +64,7 @@ The Windows ZIP checks for updates at startup and once a day while JoyPair runs.
 | Mode | Linux | Windows 11 |
 | --- | --- | --- |
 | **Standard Bluetooth** | The default. BlueZ keeps the adapter available to other devices. Enable **Fast Wake** for normal-button reconnections. | Keeps the Windows Bluetooth driver and native controller support for Steam Input. Normal-button wake depends on the adapter and driver. |
-| **Instant Wake (Direct HCI)** | Reserves one adapter for fast wake and supports native Joy-Con output with gyro and HD Rumble. | Uses the built-in WinUSB driver on one adapter for fast wake. Controller output uses virtual Xbox 360 or DualShock 4 devices through ViGEmBus. |
+| **Instant Wake (Direct HCI)** | Reserves one adapter for fast wake, dedicated radio airtime (stronger link stability and usable range), and native Joy-Con output with gyro and HD Rumble. | Uses the built-in WinUSB driver on one adapter for fast wake and dedicated radio airtime (fewer dropouts and better range than stock Windows Bluetooth). Controller output uses virtual Xbox 360 or DualShock 4 devices through ViGEmBus. |
 
 Use a dedicated adapter for Instant Wake if you also use Bluetooth headphones, mice, or keyboards. If Standard Windows Bluetooth fails to reconnect sleeping Joy-Cons, **Unpair when a controller disconnects** and **Automatically pair any discovered Joy-Con** can streamline re-pairing with **SYNC**. See the [Direct HCI architecture](docs/direct-hci-architecture.md) for driver and adapter details.
 
@@ -78,7 +78,7 @@ Direct HCI is still young. Here is what has actually been tested on real hardwar
 | Built-in Realtek RTL8851BE (`0BDA:B850`) on Windows | Verified (~1.5 s dual pair, fast wakes) | Verified (`RTBTCore` v2 `DriverStore` loader) | Tested |
 | Built-in Realtek (`0BDA:4853`) on Linux (Arch + KDE Plasma 6 Wayland, BlueZ 5.88) | Verified (BlueZ `+ Pair Joy-Con`, `fast-connectable` normal-button wakes, `hid-nintendo` + `/dev/hidraw`, `/dev/uinput` Xbox 360, `/dev/uhid` DS4 + Motion Sensors, KDE tray) | Verified (`btusb`) | Tested (recommended for single-adapter Linux) |
 | ASUS USB-BT500 (`0B05:190E`) on Linux (`HCI_CHANNEL_USER`, Arch + KDE Plasma 6 Wayland) | Verified (one-click Polkit setup, zero-prompt reclaim across restarts, built-in `hci0` untouched) | Verified (`btusb`) | Tested (recommended for 2+ adapters on Linux) |
-| Other Realtek USB (`0BDA:*`, TP-Link UB500) and ROM dongles (CSR8510 / Barrot) on Windows | Supported | Supported (v1/v2 `.bin`/`.dat` or ROM) | Untested, expected to work |
+| Other Realtek USB (`0BDA:*`, TP-Link UB500) and ROM dongles (CSR8510 / Barrot) on Windows | Supported | Supported (v1/v2 `.bin`/`.dat` or OEM `.dll` patch containers, or ROM) | Untested, expected to work |
 | Intel (`8087:*`), Broadcom (`0A5C:*`), MediaTek (`0E8D:*`) on Windows | Expected to work | Cold-boot firmware upload not implemented yet | Experimental |
 
 Standard Bluetooth Mode works with any Windows 11 Bluetooth adapter or Linux BlueZ adapter and does not change drivers.
@@ -94,7 +94,7 @@ Controller input features are optional and live under **Settings**:
 - Turning on **Cemuhook DSU motion server (UDP 26760)** streams calibrated 6-axis gyro and accelerometer data on `127.0.0.1:26760` for Dolphin, Cemu, Ryujinx, Yuzu, and PCSX2. It works standalone on both Windows and Linux, and exposes either a combined slot (when merged) or individual L/R slots (when split).
 - In Standard Bluetooth mode, leave the virtual gamepad off if Steam Input or a game already handles your Joy-Cons directly, otherwise you will get double input.
 
-Direct HCI reads the controller's stored stick calibration for virtual gamepad output.
+Direct HCI reads the controller's stored stick and 6-axis IMU calibration (`0x6020` / `0x8026`) for virtual gamepad and DSU output, averages all three 180 Hz IMU samples per 60 Hz report, and pauses Page Scan while all paired controllers are connected so the radio stays dedicated to active gameplay.
 
 Not implemented yet: Switch-specific HD Rumble haptic textures and custom key remapping.
 
