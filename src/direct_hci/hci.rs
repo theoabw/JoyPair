@@ -274,6 +274,10 @@ enum ScanMode {
 pub struct HciHost {
     init_phase: InitPhase,
     scan_mode: ScanMode,
+    /// Whether the adapter currently has Fast Interlaced Page Scan parameters
+    /// (`0x01`, `0x0080 / 0x0024`) programmed, as opposed to `LightWake`
+    /// standard parameters (`0x00`, `0x0200 / 0x0012`).
+    fast_page_scan_params: bool,
     local_addr: Option<BdAddr>,
     store: KeyStore,
     load_store_from_disk: bool,
@@ -302,6 +306,7 @@ impl HciHost {
             } else {
                 ScanMode::FastWake
             },
+            fast_page_scan_params: true,
             local_addr: None,
             store: KeyStore::in_memory(),
             load_store_from_disk: true,
@@ -444,6 +449,7 @@ impl HciHost {
         } else {
             ScanMode::FastWake
         };
+        self.fast_page_scan_params = true;
         self.inquiry_active = false;
         self.connecting_addrs.clear();
         self.pending_wake_start.clear();
@@ -502,7 +508,6 @@ impl HciHost {
         if desired == self.scan_mode {
             return Ok(());
         }
-        let prev = self.scan_mode;
         self.scan_mode = desired;
         match desired {
             ScanMode::Playing => {
@@ -515,15 +520,17 @@ impl HciHost {
                 p[0..2].copy_from_slice(&0x0200u16.to_le_bytes());
                 p[2..4].copy_from_slice(&0x0012u16.to_le_bytes());
                 transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, &p)?;
+                self.fast_page_scan_params = false;
                 transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x02])?;
             }
             ScanMode::FastWake | ScanMode::Pairing => {
-                if prev == ScanMode::LightWake {
+                if !self.fast_page_scan_params {
                     transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_TYPE, &[0x01])?;
                     let mut p = [0u8; 4];
                     p[0..2].copy_from_slice(&0x0080u16.to_le_bytes());
                     p[2..4].copy_from_slice(&0x0024u16.to_le_bytes());
                     transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, &p)?;
+                    self.fast_page_scan_params = true;
                 }
                 let scan_byte = if desired == ScanMode::Pairing { 0x03 } else { 0x02 };
                 transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[scan_byte])?;
@@ -578,9 +585,17 @@ impl HciHost {
                 count += 1;
             }
         }
-        if count > 0 && self.scan_mode == ScanMode::Playing {
-            // Re-enable Fast Page Scan immediately so the sleeping controllers
-            // can wake right back up on any button press.
+        if count > 0 && matches!(self.scan_mode, ScanMode::Playing | ScanMode::LightWake) {
+            // Re-enable Fast Interlaced Page Scan immediately so the sleeping
+            // controllers can wake right back up on any button press.
+            if !self.fast_page_scan_params {
+                transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_TYPE, &[0x01])?;
+                let mut p = [0u8; 4];
+                p[0..2].copy_from_slice(&0x0080u16.to_le_bytes());
+                p[2..4].copy_from_slice(&0x0024u16.to_le_bytes());
+                transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, &p)?;
+                self.fast_page_scan_params = true;
+            }
             self.scan_mode = ScanMode::FastWake;
             transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x02])?;
         }
@@ -819,6 +834,7 @@ impl HciHost {
                 } else {
                     ScanMode::FastWake
                 };
+                self.fast_page_scan_params = true;
                 if let Some(local_addr) = self.local_addr {
                     self.events.push_back(DirectHciEvent::AdapterReady { local_addr });
                 }
@@ -2282,6 +2298,85 @@ mod tests {
         host.step(&mut t, 0).unwrap();
 
         assert_eq!(host.scan_mode, ScanMode::FastWake);
+        assert_eq!(t.sent_cmds.last(), Some(&(OPCODE_WRITE_SCAN_ENABLE, vec![0x02])));
+    }
+
+    #[test]
+    fn restores_fast_page_scan_params_after_light_wake_to_playing_to_fast_wake() {
+        let jc1 = BdAddr::parse("02:AA:BB:CC:DD:11").unwrap();
+        let jc2 = BdAddr::parse("02:AA:BB:CC:DD:12").unwrap();
+        let pro = BdAddr::parse("02:AA:BB:CC:DD:13").unwrap();
+        let mut store = KeyStore::in_memory();
+        for (addr, kind) in [
+            (jc1, ControllerKind::JoyConLeft),
+            (jc2, ControllerKind::JoyConRight),
+            (pro, ControllerKind::ProController),
+        ] {
+            store.upsert(addr, LinkKey([0x22; 16]), 0x04, Some(kind)).unwrap();
+        }
+
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(store, false);
+        host.init_phase = InitPhase::Ready;
+        host.scan_mode = ScanMode::FastWake;
+
+        let make_ready = |handle: u16, addr: BdAddr, kind: ControllerKind| {
+            let mut conn = Connection::new(handle, addr, false, Some(kind), None, 1);
+            conn.control = L2capChannel {
+                local_cid: 0x40,
+                remote_cid: 0x40,
+                local_conf_done: true,
+                remote_conf_done: true,
+            };
+            conn.interrupt = L2capChannel {
+                local_cid: 0x41,
+                remote_cid: 0x41,
+                local_conf_done: true,
+                remote_conf_done: true,
+            };
+            conn
+        };
+
+        host.connections.insert(1, make_ready(1, jc1, ControllerKind::JoyConLeft));
+        host.check_hid_channels_ready(&mut t, 1).unwrap();
+        assert_eq!(host.scan_mode, ScanMode::FastWake);
+
+        // 2 of 3 connected -> LightWake (standard non-interlaced scan).
+        host.connections.insert(2, make_ready(2, jc2, ControllerKind::JoyConRight));
+        host.check_hid_channels_ready(&mut t, 2).unwrap();
+        assert_eq!(host.scan_mode, ScanMode::LightWake);
+        assert!(!host.fast_page_scan_params);
+
+        // 3 of 3 connected -> Playing (scan off, hardware still holds LightWake params).
+        host.connections.insert(3, make_ready(3, pro, ControllerKind::ProController));
+        host.check_hid_channels_ready(&mut t, 3).unwrap();
+        assert_eq!(host.scan_mode, ScanMode::Playing);
+        assert!(!host.fast_page_scan_params);
+
+        // Disconnect 2 controllers -> back to FastWake; must reprogram fast interlaced params.
+        t.sent_cmds.clear();
+        for handle in [3u8, 2u8] {
+            t.inbound.push_back(HciInbound::Event(vec![
+                EVT_DISCONNECTION_COMPLETE,
+                4,
+                0x00,
+                handle,
+                0x00,
+                0x13,
+            ]));
+        }
+        host.step(&mut t, 0).unwrap();
+
+        assert_eq!(host.scan_mode, ScanMode::FastWake);
+        assert!(host.fast_page_scan_params);
+        assert!(
+            t.sent_cmds
+                .contains(&(OPCODE_WRITE_PAGE_SCAN_TYPE, vec![0x01]))
+        );
+        assert!(
+            t.sent_cmds
+                .contains(&(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, vec![0x80, 0x00, 0x24, 0x00]))
+        );
         assert_eq!(t.sent_cmds.last(), Some(&(OPCODE_WRITE_SCAN_ENABLE, vec![0x02])));
     }
 }

@@ -1220,6 +1220,8 @@ impl WorkerState {
             }
         }
         if need_adapter_reset {
+            #[cfg(target_os = "linux")]
+            session.hid_connections.clear();
             session.live.clear();
             session.last_reports.clear();
             session.silent_since.clear();
@@ -1243,6 +1245,7 @@ impl WorkerState {
         if let Some(notice) = new_notice {
             self.notice = Some(notice);
         }
+        let pushed_logs = !logs_to_push.is_empty();
         for line in logs_to_push {
             self.push_log(line);
         }
@@ -1268,7 +1271,7 @@ impl WorkerState {
         {
             self.sync_virtual_pads();
         }
-        received_events || released_input || timer_changed
+        received_events || released_input || timer_changed || pads_dirty || pushed_logs
     }
 
     fn build_snapshot(&self) -> DirectHciSnapshot {
