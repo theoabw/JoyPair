@@ -402,6 +402,11 @@ impl PairingApp {
         #[cfg(windows)]
         let updates = (!preview_mode && crate::updater::enabled())
             .then(|| updates::Updates::new(config.automatic_update_checks));
+        let mut native_input_settings = input_settings;
+        if config.mode == AppMode::DirectHci {
+            native_input_settings.virtual_gamepad = false;
+            native_input_settings.dsu_server = false;
+        }
         let mut app = Self {
             backend,
             state: ViewState::default(),
@@ -410,8 +415,8 @@ impl PairingApp {
             settings: settings::Settings::new(config),
             poll_task: None,
             view: initial_view,
-            input: InputService::start(input_settings),
-            input_snapshot: InputSnapshot::empty(input_settings),
+            input: InputService::start(native_input_settings),
+            input_snapshot: InputSnapshot::empty(native_input_settings),
             direct_hci,
             direct_hci_snapshot: DirectHciSnapshot::initial(input_settings),
             #[cfg(target_os = "linux")]

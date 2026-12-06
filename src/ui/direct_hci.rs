@@ -1987,9 +1987,10 @@ impl PairingApp {
         }
         match self.settings.config.mode {
             AppMode::DirectHci => {
-                // Hand ViGEmBus ownership to DirectHciService while in Instant Wake Mode.
+                // Hand virtual gamepad and DSU server ownership to DirectHciService while in Instant Wake Mode.
                 let mut native_input = self.input_settings();
                 native_input.virtual_gamepad = false;
+                native_input.dsu_server = false;
                 self.input.update_settings(native_input);
 
                 self.direct_hci.update_input_settings(self.input_settings());
@@ -2113,7 +2114,12 @@ impl PairingApp {
         let _ = config.save();
         self.settings.config = config;
         self.direct_hci.restore_windows_bluetooth(instance_id);
-        self.input.update_settings(self.input_settings());
+        let mut native_input = self.input_settings();
+        if self.settings.config.mode == AppMode::DirectHci {
+            native_input.virtual_gamepad = false;
+            native_input.dsu_server = false;
+        }
+        self.input.update_settings(native_input);
         cx.notify();
     }
 

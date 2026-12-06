@@ -379,6 +379,7 @@ struct WorkerState {
     virtual_pads: VirtualGamepadSink,
     logs: VecDeque<String>,
     error: Option<String>,
+    dismissed_pad_error: Option<String>,
     notice: Option<String>,
     driver_busy: bool,
     needs_relaunch: bool,
@@ -399,6 +400,7 @@ impl WorkerState {
             virtual_pads: VirtualGamepadSink::new(),
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
             error: None,
+            dismissed_pad_error: None,
             notice: None,
             driver_busy: false,
             needs_relaunch: false,
@@ -468,6 +470,7 @@ impl WorkerState {
     fn start_session(&mut self, adapter_id: Option<String>, pairing_mode: bool) {
         self.stop_session(false);
         self.error = None;
+        self.dismissed_pad_error = None;
         self.notice = None;
         self.refresh_adapters();
 
@@ -738,6 +741,7 @@ impl WorkerState {
             }
             DirectHciCommand::SetInputSettings(settings) => {
                 self.settings = settings;
+                self.dismissed_pad_error = None;
                 if let Some(session) = self.active.as_mut() {
                     let _ = session
                         .host
@@ -756,6 +760,7 @@ impl WorkerState {
             }
             DirectHciCommand::DismissError => {
                 self.error = None;
+                self.dismissed_pad_error = self.virtual_pads.error();
             }
         }
     }
@@ -1194,7 +1199,12 @@ impl WorkerState {
         snap.logs = self.logs.iter().cloned().collect();
         snap.error = self.error.clone().or_else(|| {
             if self.active.is_some() && (self.settings.virtual_gamepad || self.settings.dsu_server) {
-                self.virtual_pads.error()
+                let pad_err = self.virtual_pads.error();
+                if pad_err.is_some() && pad_err == self.dismissed_pad_error {
+                    None
+                } else {
+                    pad_err
+                }
             } else {
                 None
             }
