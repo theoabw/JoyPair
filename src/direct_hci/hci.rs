@@ -436,9 +436,19 @@ impl HciHost {
         self.events.drain(..)
     }
 
-    /// Kick off controller initialization (`HCI_Reset` onwards).
+    /// Kick off (or re-run) controller initialization (`HCI_Reset` onwards).
     pub fn start(&mut self, transport: &mut dyn HciTransport) -> Result<(), String> {
         self.init_phase = InitPhase::Reset;
+        self.scan_mode = if self.pairing_enabled {
+            ScanMode::Pairing
+        } else {
+            ScanMode::FastWake
+        };
+        self.inquiry_active = false;
+        self.connecting_addrs.clear();
+        self.pending_wake_start.clear();
+        self.connections.clear();
+        self.early_acl.clear();
         transport.send_cmd(OPCODE_RESET, &[])
     }
 

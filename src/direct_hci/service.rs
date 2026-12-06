@@ -317,6 +317,10 @@ struct ActiveSession {
     /// Tracks when a controller first went silent after releasing stale input
     /// so we can proactively disconnect a wedged link at `DEAD_LINK_TIMEOUT`.
     silent_since: HashMap<BdAddr, Instant>,
+    /// Timestamp of the most recent dead-link disconnect; if two controllers
+    /// go dead within 1.5 s of each other, the adapter baseband itself hung and
+    /// needs an `HCI_Reset` to restore Page Scan.
+    last_dead_link_at: Option<Instant>,
     pending_rumble: BTreeMap<BdAddr, RumbleMotors>,
     rumble_retry_at: Instant,
     reconnect_ms: HashMap<BdAddr, u32>,
@@ -525,6 +529,7 @@ impl WorkerState {
             live: BTreeMap::new(),
             last_reports: HashMap::new(),
             silent_since: HashMap::new(),
+            last_dead_link_at: None,
             pending_rumble: BTreeMap::new(),
             rumble_retry_at: Instant::now(),
             reconnect_ms: HashMap::new(),
@@ -1192,13 +1197,45 @@ impl WorkerState {
             .filter(|(_, since)| now.duration_since(**since) >= DEAD_LINK_TIMEOUT)
             .map(|(&addr, _)| addr)
             .collect();
+        let mut need_adapter_reset = false;
         for addr in wedged_addrs {
             session.silent_since.remove(&addr);
-            if session.host.disconnect_addr(session.transport.as_mut(), addr).unwrap_or(false) {
+            if session
+                .last_dead_link_at
+                .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(1500))
+            {
+                need_adapter_reset = true;
+            }
+            session.last_dead_link_at = Some(now);
+            if !need_adapter_reset
+                && session
+                    .host
+                    .disconnect_addr(session.transport.as_mut(), addr)
+                    .unwrap_or(false)
+            {
                 logs_to_push.push(format!(
                     "Link silent for >{} s on {addr}; disconnecting so it can reconnect cleanly.",
                     DEAD_LINK_TIMEOUT.as_secs()
                 ));
+            }
+        }
+        if need_adapter_reset {
+            session.live.clear();
+            session.last_reports.clear();
+            session.silent_since.clear();
+            session.pending_rumble.clear();
+            session.last_dead_link_at = None;
+            pads_dirty = true;
+            match session.host.start(&mut *session.transport) {
+                Ok(()) => {
+                    logs_to_push.push(
+                        "Multiple links went silent simultaneously; resetting Bluetooth adapter (HCI_Reset) so controllers can reconnect."
+                            .into(),
+                    );
+                }
+                Err(error) => {
+                    logs_to_push.push(format!("Adapter HCI_Reset recovery failed: {error}"));
+                }
             }
         }
         let has_live = !session.live.is_empty();
