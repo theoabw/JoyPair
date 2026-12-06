@@ -30,12 +30,12 @@ use windows::{
                 SetupDiGetDeviceRegistryPropertyW, SetupDiOpenDevRegKey,
             },
             Usb::{
-                PIPE_TRANSFER_TIMEOUT, USB_INTERFACE_DESCRIPTOR, USBD_PIPE_TYPE,
+                AUTO_CLEAR_STALL, PIPE_TRANSFER_TIMEOUT, USB_INTERFACE_DESCRIPTOR, USBD_PIPE_TYPE,
                 UsbdPipeTypeBulk, UsbdPipeTypeInterrupt, WINUSB_INTERFACE_HANDLE,
                 WINUSB_PIPE_INFORMATION, WINUSB_SETUP_PACKET, WinUsb_AbortPipe,
                 WinUsb_ControlTransfer, WinUsb_Free, WinUsb_GetOverlappedResult,
                 WinUsb_Initialize, WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe,
-                WinUsb_SetPipePolicy, WinUsb_WritePipe,
+                WinUsb_ResetPipe, WinUsb_SetPipePolicy, WinUsb_WritePipe,
             },
         },
         Foundation::{
@@ -676,8 +676,10 @@ impl WinUsbHciTransport {
             }
         };
 
-        // Set 150ms transfer timeout on IN pipes so reader threads exit cleanly on Drop.
+        // Set 150ms transfer timeout on pipes so reader threads exit cleanly on Drop,
+        // and enable AUTO_CLEAR_STALL so a transient USB STALL never wedges ACL/Event RX.
         let timeout_ms: u32 = 150;
+        let auto_clear: u8 = 1;
         unsafe {
             for pipe_id in [pipes.event_in, pipes.acl_in, pipes.acl_out] {
                 let _ = WinUsb_SetPipePolicy(
@@ -686,6 +688,13 @@ impl WinUsbHciTransport {
                     PIPE_TRANSFER_TIMEOUT,
                     std::mem::size_of::<u32>() as u32,
                     &timeout_ms as *const u32 as *const _,
+                );
+                let _ = WinUsb_SetPipePolicy(
+                    winusb,
+                    pipe_id,
+                    AUTO_CLEAR_STALL,
+                    std::mem::size_of::<u8>() as u32,
+                    &auto_clear as *const u8 as *const _,
                 );
             }
         }
@@ -722,9 +731,19 @@ impl WinUsbHciTransport {
                             Err(err)
                                 if err == ERROR_SEM_TIMEOUT || err == ERROR_OPERATION_ABORTED =>
                             {
+                                accum.clear();
                                 continue;
                             }
-                            Err(_) => {
+                            Err(err) => {
+                                tracing::warn!(
+                                    pipe = format_args!("0x{pipe:02X}"),
+                                    error = err.0,
+                                    "WinUSB HCI event pipe read failed; resetting pipe"
+                                );
+                                accum.clear();
+                                unsafe {
+                                    let _ = WinUsb_ResetPipe(usb.0, pipe);
+                                }
                                 thread::sleep(Duration::from_millis(5));
                                 continue;
                             }
@@ -777,9 +796,19 @@ impl WinUsbHciTransport {
                             Err(err)
                                 if err == ERROR_SEM_TIMEOUT || err == ERROR_OPERATION_ABORTED =>
                             {
+                                accum.clear();
                                 continue;
                             }
-                            Err(_) => {
+                            Err(err) => {
+                                tracing::warn!(
+                                    pipe = format_args!("0x{pipe:02X}"),
+                                    error = err.0,
+                                    "WinUSB HCI ACL pipe read failed; resetting pipe"
+                                );
+                                accum.clear();
+                                unsafe {
+                                    let _ = WinUsb_ResetPipe(usb.0, pipe);
+                                }
                                 thread::sleep(Duration::from_millis(5));
                                 continue;
                             }
@@ -788,6 +817,16 @@ impl WinUsbHciTransport {
                             accum.extend_from_slice(&buf[..read as usize]);
                             while accum.len() >= 4 {
                                 let len = u16::from_le_bytes([accum[2], accum[3]]) as usize;
+                                // Bluetooth Classic ACL payloads are bounded well below 1024 bytes;
+                                // discard corrupt/desynced framing so the pipe can never wedge.
+                                if len > 1024 {
+                                    tracing::warn!(
+                                        len,
+                                        "WinUSB HCI ACL framing desync; clearing accumulator"
+                                    );
+                                    accum.clear();
+                                    break;
+                                }
                                 let total = 4 + len;
                                 if accum.len() < total {
                                     break;
