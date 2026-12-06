@@ -252,9 +252,24 @@ enum InitPhase {
     Ready,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanMode {
+    /// Inquiry + Page Scan (`0x03`), fast interlaced.
+    Pairing,
+    /// Page Scan (`0x02`), fast interlaced (0x0080 / 0x0024) for ~210 ms wakes.
+    FastWake,
+    /// Page Scan (`0x02`), light standard (0x0200 / 0x0012, ~3.5% duty cycle)
+    /// when multiple controllers are already active so active links aren't starved.
+    LightWake,
+    /// Page & Inquiry Scan off (`0x00`, 0% radio overhead) when all paired
+    /// controllers are already connected and playing.
+    Playing,
+}
+
 /// Core Bluetooth Classic HCI + L2CAP + Joy-Con host.
 pub struct HciHost {
     init_phase: InitPhase,
+    scan_mode: ScanMode,
     local_addr: Option<BdAddr>,
     store: KeyStore,
     load_store_from_disk: bool,
@@ -278,6 +293,11 @@ impl HciHost {
     pub fn new(pairing_enabled: bool) -> Self {
         Self {
             init_phase: InitPhase::Reset,
+            scan_mode: if pairing_enabled {
+                ScanMode::Pairing
+            } else {
+                ScanMode::FastWake
+            },
             local_addr: None,
             store: KeyStore::in_memory(),
             load_store_from_disk: true,
@@ -432,11 +452,68 @@ impl HciHost {
             return Ok(());
         }
         if enabled {
-            transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x03])?;
+            self.update_scan_mode(transport)?;
             self.start_inquiry_if_needed(transport)?;
         } else {
             self.stop_inquiry_if_active(transport)?;
-            transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x02])?;
+            self.update_scan_mode(transport)?;
+        }
+        Ok(())
+    }
+
+    fn desired_scan_mode(&self) -> ScanMode {
+        if self.pairing_enabled {
+            return ScanMode::Pairing;
+        }
+        let ready_count = self.connections.values().filter(|c| c.hid_ready).count();
+        let stored_count = self.store.len();
+        if stored_count > 0 && ready_count >= stored_count {
+            ScanMode::Playing
+        } else if ready_count >= 2 {
+            ScanMode::LightWake
+        } else {
+            ScanMode::FastWake
+        }
+    }
+
+    /// Adapt Page Scan duty cycle to active controller state. Fast Interlaced
+    /// Page Scan (`0x0080 / 0x0024`) uses ~56% of radio airtime (great for ~210 ms
+    /// wakes when idle, but starves active links and triggers LMP 0x22 timeouts
+    /// on single-antenna dongles like RTL8761B if left on while playing).
+    fn update_scan_mode(&mut self, transport: &mut dyn HciTransport) -> Result<(), String> {
+        if !self.is_ready() {
+            return Ok(());
+        }
+        let desired = self.desired_scan_mode();
+        if desired == self.scan_mode {
+            return Ok(());
+        }
+        let prev = self.scan_mode;
+        self.scan_mode = desired;
+        match desired {
+            ScanMode::Playing => {
+                transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x00])?;
+            }
+            ScanMode::LightWake => {
+                // Standard (non-interlaced) 320 ms interval / 11.25 ms window (~3.5% duty cycle).
+                transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_TYPE, &[0x00])?;
+                let mut p = [0u8; 4];
+                p[0..2].copy_from_slice(&0x0200u16.to_le_bytes());
+                p[2..4].copy_from_slice(&0x0012u16.to_le_bytes());
+                transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, &p)?;
+                transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x02])?;
+            }
+            ScanMode::FastWake | ScanMode::Pairing => {
+                if prev == ScanMode::LightWake {
+                    transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_TYPE, &[0x01])?;
+                    let mut p = [0u8; 4];
+                    p[0..2].copy_from_slice(&0x0080u16.to_le_bytes());
+                    p[2..4].copy_from_slice(&0x0024u16.to_le_bytes());
+                    transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, &p)?;
+                }
+                let scan_byte = if desired == ScanMode::Pairing { 0x03 } else { 0x02 };
+                transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[scan_byte])?;
+            }
         }
         Ok(())
     }
@@ -464,6 +541,12 @@ impl HciHost {
                 )));
                 count += 1;
             }
+        }
+        if count > 0 && self.scan_mode == ScanMode::Playing {
+            // Re-enable Fast Page Scan immediately so the sleeping controllers
+            // can wake right back up on any button press.
+            self.scan_mode = ScanMode::FastWake;
+            transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x02])?;
         }
         Ok(count)
     }
@@ -671,6 +754,11 @@ impl HciHost {
             }
             (InitPhase::WriteScanEnable, OPCODE_WRITE_SCAN_ENABLE) => {
                 self.init_phase = InitPhase::Ready;
+                self.scan_mode = if self.pairing_enabled {
+                    ScanMode::Pairing
+                } else {
+                    ScanMode::FastWake
+                };
                 if let Some(local_addr) = self.local_addr {
                     self.events.push_back(DirectHciEvent::AdapterReady { local_addr });
                 }
@@ -909,6 +997,7 @@ impl HciHost {
                 reason,
             });
         }
+        self.update_scan_mode(transport)?;
         self.start_inquiry_if_needed(transport)?;
         Ok(())
     }
@@ -1309,6 +1398,7 @@ impl HciHost {
                 kind,
                 reconnect_ms,
             });
+            self.update_scan_mode(transport)?;
             self.start_inquiry_if_needed(transport)?;
         }
         Ok(())
@@ -2081,5 +2171,46 @@ mod tests {
 
         assert!(host.send_rumble(&mut t, addr, rumble).unwrap());
         assert_eq!(t.sent_acls.len(), 3);
+    }
+
+    #[test]
+    fn disables_page_scan_when_all_paired_controllers_connect_and_restores_on_disconnect() {
+        let jc = BdAddr::parse("02:AA:BB:CC:DD:04").unwrap();
+        let mut store = KeyStore::in_memory();
+        store
+            .upsert(jc, LinkKey([0x11; 16]), 0x04, Some(ControllerKind::JoyConLeft))
+            .unwrap();
+
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(store, false);
+        host.init_phase = InitPhase::Ready;
+        host.scan_mode = ScanMode::FastWake;
+
+        let mut conn = Connection::new(1, jc, false, Some(ControllerKind::JoyConLeft), None, 1);
+        conn.control = L2capChannel {
+            local_cid: 0x40,
+            remote_cid: 0x40,
+            local_conf_done: true,
+            remote_conf_done: true,
+        };
+        conn.interrupt = L2capChannel {
+            local_cid: 0x41,
+            remote_cid: 0x41,
+            local_conf_done: true,
+            remote_conf_done: true,
+        };
+        host.connections.insert(1, conn);
+        host.check_hid_channels_ready(&mut t, 1).unwrap();
+
+        assert_eq!(host.scan_mode, ScanMode::Playing);
+        assert_eq!(t.sent_cmds.last(), Some(&(OPCODE_WRITE_SCAN_ENABLE, vec![0x00])));
+
+        // Disconnecting restores FastWake page scan immediately.
+        let disc = vec![EVT_DISCONNECTION_COMPLETE, 4, 0x00, 0x01, 0x00, 0x13];
+        t.inbound.push_back(HciInbound::Event(disc));
+        host.step(&mut t, 0).unwrap();
+
+        assert_eq!(host.scan_mode, ScanMode::FastWake);
+        assert_eq!(t.sent_cmds.last(), Some(&(OPCODE_WRITE_SCAN_ENABLE, vec![0x02])));
     }
 }
