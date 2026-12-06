@@ -25,13 +25,17 @@ pub mod uinput_linux;
 #[cfg(windows)]
 mod windows;
 
-use std::sync::{
-    Arc, Mutex,
-    mpsc::{self, Sender},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Sender},
+    },
+    time::Instant,
 };
 
 pub use mapping::GamepadState;
-pub(crate) use protocol::StickCalibration;
+pub(crate) use protocol::{ImuCalibration, StickCalibration};
 pub use protocol::{
     Buttons, ControllerKind, ImuSample, Link, ParsedReport, Stick, parse_standard_report,
 };
@@ -239,6 +243,133 @@ pub fn apply_parsed_report(input: &mut ControllerInput, parsed: ParsedReport) {
     if parsed.imu.is_some() {
         input.imu = parsed.imu;
     }
+}
+
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub(crate) struct DesiredOutput {
+    /// Stable slot key used to keep the virtual target plugged in across L/R
+    /// wake-ups without hot-unplugging the virtual controller in Steam/games.
+    pub target_key: String,
+    pub label: String,
+    pub seed: String,
+    pub source_keys: Vec<String>,
+    pub link: Link,
+    pub battery: u8,
+    pub charging: bool,
+    pub capture: bool,
+    pub state: GamepadState,
+    pub imu: Option<imu::ImuReading>,
+    pub imu_at: Option<Instant>,
+}
+
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub(crate) fn desired_outputs(
+    settings: &InputSettings,
+    controllers: &[ControllerInput],
+    imu_readings: &HashMap<String, imu::ImuReading>,
+) -> Vec<DesiredOutput> {
+    let left = controllers
+        .iter()
+        .find(|input| input.kind == ControllerKind::JoyConLeft);
+    let right = controllers
+        .iter()
+        .find(|input| input.kind == ControllerKind::JoyConRight);
+    let pro = controllers
+        .iter()
+        .find(|input| input.kind == ControllerKind::ProController);
+    let mut outputs = Vec::new();
+
+    if settings.merge_joycons {
+        if left.is_some() || right.is_some() {
+            let state = mapping::map_merged(left, right, settings.swap_ab_xy);
+            let label = match (left, right) {
+                (Some(_), Some(_)) => "Merged Joy-Cons",
+                (Some(_), None) => "Joy-Con (L)",
+                (None, Some(_)) => "Joy-Con (R)",
+                (None, None) => unreachable!(),
+            };
+            // Match BetterJoy: prefer Right Joy-Con IMU when merged, fall back to Left.
+            let primary = right.or(left);
+            let imu = primary.and_then(|c| imu_readings.get(&c.key).copied());
+            let imu_at = imu.and_then(|_| primary.and_then(|c| c.imu.map(|s| s.received_at)));
+            let battery = match (left, right) {
+                (Some(l), Some(r)) => l.battery.min(r.battery),
+                (Some(c), None) | (None, Some(c)) => c.battery,
+                (None, None) => 0,
+            };
+            let charging = left.is_some_and(|c| c.charging) || right.is_some_and(|c| c.charging);
+            let capture = left.is_some_and(|c| c.buttons.capture);
+            let link = primary.map(|c| c.link).unwrap_or(Link::Bluetooth);
+            let seed = primary.map(|c| c.key.clone()).unwrap_or_else(|| label.into());
+            let mut source_keys = Vec::new();
+            if let Some(l) = left {
+                source_keys.push(l.key.clone());
+            }
+            if let Some(r) = right {
+                source_keys.push(r.key.clone());
+            }
+            outputs.push(DesiredOutput {
+                target_key: "merged-joycons".to_string(),
+                label: label.to_string(),
+                seed,
+                source_keys,
+                link,
+                battery,
+                charging,
+                capture,
+                state,
+                imu,
+                imu_at,
+            });
+        }
+        if let Some(pro) = pro {
+            let imu = imu_readings.get(&pro.key).copied();
+            let imu_at = imu.and_then(|_| pro.imu.map(|s| s.received_at));
+            outputs.push(DesiredOutput {
+                target_key: "pro-controller".to_string(),
+                label: "Pro Controller".to_string(),
+                seed: pro.key.clone(),
+                source_keys: vec![pro.key.clone()],
+                link: pro.link,
+                battery: pro.battery,
+                charging: pro.charging,
+                capture: pro.buttons.capture,
+                state: mapping::map_pro(pro, settings.swap_ab_xy),
+                imu,
+                imu_at,
+            });
+        }
+    } else {
+        for (idx, controller) in controllers.iter().enumerate() {
+            let state = mapping::map_single(controller, settings.swap_ab_xy);
+            let label = if controllers
+                .iter()
+                .filter(|c| c.kind == controller.kind)
+                .count()
+                > 1
+            {
+                format!("{} #{}", controller.kind.label(), idx + 1)
+            } else {
+                controller.kind.label().to_string()
+            };
+            let imu = imu_readings.get(&controller.key).copied();
+            let imu_at = imu.and_then(|_| controller.imu.map(|s| s.received_at));
+            outputs.push(DesiredOutput {
+                target_key: controller.key.clone(),
+                label,
+                seed: controller.key.clone(),
+                source_keys: vec![controller.key.clone()],
+                link: controller.link,
+                battery: controller.battery,
+                charging: controller.charging,
+                capture: controller.buttons.capture,
+                state,
+                imu,
+                imu_at,
+            });
+        }
+    }
+    outputs
 }
 
 /// Reusable virtual gamepad sink (ViGEmBus + DSU on Windows; `/dev/uhid`

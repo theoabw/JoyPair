@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::protocol::{ControllerKind, ImuSample};
+use super::protocol::{ControllerKind, ImuCalibration, ImuSample};
 
 /// Default Nintendo Switch accelerometer scale (`±8g`, 4096 LSB/g).
 pub const SWITCH_ACCEL_LSB_PER_G: f32 = 4096.0;
@@ -72,15 +72,25 @@ impl ImuReading {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BiasSource {
+    #[default]
+    None,
+    Factory,
+    Stationary,
+}
+
 /// Automatic stationary gyro zero-bias estimator.
 ///
 /// Switch controllers often have a static resting gyro offset of 5-40 LSB
-/// (~0.3-2.8 deg/s). Whenever the controller sits still for long enough, this
-/// tracks and subtracts the DC bias so aiming cursors do not drift.
+/// (~0.3-2.8 deg/s). When Direct HCI reads SPI IMU calibration, the factory or
+/// user zero offset is applied immediately from the first frame. Whenever the
+/// controller sits still for long enough, this also tracks and subtracts
+/// residual or thermal DC bias so aiming cursors do not drift.
 #[derive(Clone, Debug, Default)]
 pub struct GyroCalibrator {
     bias: [f32; 3],
-    has_bias: bool,
+    bias_source: BiasSource,
     last_sample_at: Option<Instant>,
     still: Option<StillWindow>,
 }
@@ -118,10 +128,31 @@ impl GyroCalibrator {
             self.still = None;
             return None;
         }
+        if self.bias_source == BiasSource::None
+            && let Some(cal) = sample.calibration
+        {
+            self.bias = cal.gyro_origin.map(f32::from);
+            self.bias_source = BiasSource::Factory;
+        }
         let raw_gyro = sample.gyro.map(f32::from);
-        let raw_accel = sample.accel.map(f32::from);
-        self.update_bias(sample.received_at, raw_gyro, raw_accel);
-        let mut reading = convert_switch_imu(kind, raw_accel, difference(raw_gyro, self.bias));
+        let accel_origin = sample
+            .calibration
+            .map_or([0.0; 3], |cal| cal.accel_origin.map(f32::from));
+        let accel_scale = sample
+            .calibration
+            .map_or([1.0 / SWITCH_ACCEL_LSB_PER_G; 3], ImuCalibration::accel_g_per_lsb);
+        let gyro_scale = sample
+            .calibration
+            .map_or([SWITCH_GYRO_DPS_PER_LSB; 3], ImuCalibration::gyro_dps_per_lsb);
+        let raw_accel = difference(sample.accel.map(f32::from), accel_origin);
+        self.update_bias(sample.received_at, raw_gyro, raw_accel, accel_scale, gyro_scale);
+        let mut reading = convert_switch_imu_scaled(
+            kind,
+            raw_accel,
+            difference(raw_gyro, self.bias),
+            accel_scale,
+            gyro_scale,
+        );
         let speed = magnitude_squared(reading.gyro_dps).sqrt();
         // A radial dead zone preserves the direction of deliberate rotation.
         let scale = if speed <= GYRO_DEADZONE_DPS {
@@ -139,7 +170,14 @@ impl GyroCalibrator {
         self.bias
     }
 
-    fn update_bias(&mut self, at: Instant, gyro: [f32; 3], accel: [f32; 3]) {
+    fn update_bias(
+        &mut self,
+        at: Instant,
+        gyro: [f32; 3],
+        accel: [f32; 3],
+        accel_scale: [f32; 3],
+        gyro_scale: [f32; 3],
+    ) {
         if let Some(previous) = self.last_sample_at {
             if at <= previous {
                 return;
@@ -150,9 +188,10 @@ impl GyroCalibrator {
         }
         self.last_sample_at = Some(at);
 
-        let gravity = accel.map(|axis| axis / SWITCH_ACCEL_LSB_PER_G);
-        let residual = difference(gyro, self.bias).map(|axis| axis * SWITCH_GYRO_DPS_PER_LSB);
-        let limit = if self.has_bias {
+        let gravity = std::array::from_fn(|axis| accel[axis] * accel_scale[axis]);
+        let residual =
+            std::array::from_fn(|axis| (gyro[axis] - self.bias[axis]) * gyro_scale[axis]);
+        let limit = if self.bias_source == BiasSource::Stationary {
             STILL_GYRO_SPREAD_DPS
         } else {
             INITIAL_BIAS_LIMIT_DPS
@@ -189,9 +228,9 @@ impl GyroCalibrator {
         let mean = window.sum.map(|sum| sum / window.count as f32);
         self.still = None;
 
-        if !self.has_bias {
+        if self.bias_source != BiasSource::Stationary {
             self.bias = mean;
-            self.has_bias = true;
+            self.bias_source = BiasSource::Stationary;
         } else {
             // After calibration, follow gradual drift without absorbing slow aim.
             let change = difference(mean, self.bias);
@@ -215,30 +254,36 @@ pub fn convert_switch_imu(
     raw_accel: [f32; 3],
     raw_gyro: [f32; 3],
 ) -> ImuReading {
+    convert_switch_imu_scaled(
+        kind,
+        raw_accel,
+        raw_gyro,
+        [1.0 / SWITCH_ACCEL_LSB_PER_G; 3],
+        [SWITCH_GYRO_DPS_PER_LSB; 3],
+    )
+}
+
+fn convert_switch_imu_scaled(
+    kind: ControllerKind,
+    raw_accel: [f32; 3],
+    raw_gyro: [f32; 3],
+    accel_scale: [f32; 3],
+    gyro_scale: [f32; 3],
+) -> ImuReading {
+    let a: [f32; 3] = std::array::from_fn(|axis| raw_accel[axis] * accel_scale[axis]);
+    let g: [f32; 3] = std::array::from_fn(|axis| raw_gyro[axis] * gyro_scale[axis]);
     let (sx, sy, sz) = match kind {
-        ControllerKind::JoyConRight => (raw_accel[0], -raw_accel[1], -raw_accel[2]),
-        ControllerKind::JoyConLeft | ControllerKind::ProController => {
-            (raw_accel[0], raw_accel[1], raw_accel[2])
-        }
+        ControllerKind::JoyConRight => (a[0], -a[1], -a[2]),
+        ControllerKind::JoyConLeft | ControllerKind::ProController => (a[0], a[1], a[2]),
     };
     let (gx, gy, gz) = match kind {
-        ControllerKind::JoyConRight => (raw_gyro[0], -raw_gyro[1], -raw_gyro[2]),
-        ControllerKind::JoyConLeft | ControllerKind::ProController => {
-            (raw_gyro[0], raw_gyro[1], raw_gyro[2])
-        }
+        ControllerKind::JoyConRight => (g[0], -g[1], -g[2]),
+        ControllerKind::JoyConLeft | ControllerKind::ProController => (g[0], g[1], g[2]),
     };
 
     // Map the Switch sensor axes to JoyPair's aligned controller axes.
-    let accel_g = [
-        sy / SWITCH_ACCEL_LSB_PER_G,
-        sz / SWITCH_ACCEL_LSB_PER_G,
-        -sx / SWITCH_ACCEL_LSB_PER_G,
-    ];
-    let gyro_dps = [
-        gy * SWITCH_GYRO_DPS_PER_LSB,
-        gz * SWITCH_GYRO_DPS_PER_LSB,
-        -gx * SWITCH_GYRO_DPS_PER_LSB,
-    ];
+    let accel_g = [sy, sz, -sx];
+    let gyro_dps = [gy, gz, -gx];
     ImuReading { accel_g, gyro_dps }
 }
 
@@ -344,12 +389,43 @@ mod tests {
         for _ in 0..100 {
             cal.process(ControllerKind::JoyConLeft, sample, sample.received_at);
         }
-        assert!(!cal.has_bias);
+        assert_eq!(cal.bias_source, BiasSource::None);
         let now = sample.received_at + MAX_SAMPLE_AGE;
         assert!(
             cal.process(ControllerKind::JoyConLeft, sample, now)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn factory_imu_calibration_removes_bias_from_first_frame_and_allows_stationary_refinement() {
+        let mut cal = GyroCalibrator::new();
+        let factory = ImuCalibration {
+            accel_origin: [10, -10, 20],
+            accel_coeff: [16394, 16374, 16404],
+            gyro_origin: [120, -80, 50],
+            gyro_coeff: [13491, 13291, 13421],
+        };
+        let mut sample = ImuSample {
+            accel: [10, -10, 4116],
+            gyro: [120, -80, 50],
+            calibration: Some(factory),
+            ..ImuSample::default()
+        };
+        // Even on the very first frame (before any still window), factory bias is removed!
+        let first = cal
+            .process(ControllerKind::JoyConLeft, sample, sample.received_at)
+            .unwrap();
+        assert_eq!(first.gyro_dps, [0.0; 3]);
+        assert!((first.accel_g[1] - 1.0).abs() < 1e-3);
+
+        // If thermal drift shifts resting offset by ~1 deg/s (15 LSB), stationary window
+        // refines it cleanly.
+        sample.received_at += MAX_SAMPLE_AGE;
+        sample.gyro = [135, -80, 50];
+        learn_rest_bias(&mut cal, &mut sample);
+        assert!((cal.bias()[0] - 135.0).abs() < 0.01);
+        assert_eq!(cal.bias_source, BiasSource::Stationary);
     }
 
     #[test]

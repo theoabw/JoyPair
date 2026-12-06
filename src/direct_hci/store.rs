@@ -41,7 +41,6 @@ impl KeyStore {
             .join(format!("keys_{}.bin", local_addr.filename_token()))
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn adapter_store_paths() -> Result<Vec<PathBuf>, String> {
         let directory = data_dir().join("direct-hci");
         let entries = match fs::read_dir(&directory) {

@@ -241,10 +241,66 @@ impl StickCalibration {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImuCalibration {
+    pub accel_origin: [i16; 3],
+    pub accel_coeff: [i16; 3],
+    pub gyro_origin: [i16; 3],
+    pub gyro_coeff: [i16; 3],
+}
+
+impl ImuCalibration {
+    /// Decode a 24-byte Nintendo Switch SPI IMU calibration block (`0x6020`
+    /// factory or `0x8026` user payload after the `0xB2 0xA1` marker).
+    pub(crate) fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() < 24 {
+            return None;
+        }
+        let read_vec = |off: usize| -> [i16; 3] {
+            [
+                i16::from_le_bytes([data[off], data[off + 1]]),
+                i16::from_le_bytes([data[off + 2], data[off + 3]]),
+                i16::from_le_bytes([data[off + 4], data[off + 5]]),
+            ]
+        };
+        let accel_origin = read_vec(0);
+        let accel_coeff = read_vec(6);
+        let gyro_origin = read_vec(12);
+        let gyro_coeff = read_vec(18);
+        let valid = (0..3).all(|axis| {
+            let accel_span = i32::from(accel_coeff[axis]) - i32::from(accel_origin[axis]);
+            let gyro_span = i32::from(gyro_coeff[axis]) - i32::from(gyro_origin[axis]);
+            (8192..=24576).contains(&accel_span)
+                && (6685..=20056).contains(&gyro_span)
+                && accel_origin[axis].unsigned_abs() <= 4096
+                && gyro_origin[axis].unsigned_abs() <= 2000
+        });
+        valid.then_some(Self {
+            accel_origin,
+            accel_coeff,
+            gyro_origin,
+            gyro_coeff,
+        })
+    }
+
+    pub(crate) fn accel_g_per_lsb(self) -> [f32; 3] {
+        std::array::from_fn(|axis| {
+            4.0 / (f32::from(self.accel_coeff[axis]) - f32::from(self.accel_origin[axis]))
+        })
+    }
+
+    pub(crate) fn gyro_dps_per_lsb(self) -> [f32; 3] {
+        std::array::from_fn(|axis| {
+            936.0 / (f32::from(self.gyro_coeff[axis]) - f32::from(self.gyro_origin[axis]))
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImuSample {
     pub accel: [i16; 3],
     pub gyro: [i16; 3],
     pub(crate) received_at: Instant,
+    pub(crate) calibration: Option<ImuCalibration>,
 }
 
 impl Default for ImuSample {
@@ -253,6 +309,7 @@ impl Default for ImuSample {
             accel: [0; 3],
             gyro: [0; 3],
             received_at: Instant::now(),
+            calibration: None,
         }
     }
 }
@@ -333,29 +390,39 @@ pub fn parse_standard_report(kind: ControllerKind, data: &[u8]) -> Option<Parsed
     let charging = battery_raw & 0x01 != 0;
     let battery = battery_raw & 0x0E;
 
-    // Each full report contains three motion samples. The last populated one
-    // is closest to the time of this report.
-    let imu = if let Some(sample) = data[13..49]
-        .chunks_exact(12)
-        .rev()
-        .find(|sample| sample.iter().any(|byte| *byte != 0))
-    {
-        Some(ImuSample {
-            accel: [
-                i16::from_le_bytes([sample[0], sample[1]]),
-                i16::from_le_bytes([sample[2], sample[3]]),
-                i16::from_le_bytes([sample[4], sample[5]]),
-            ],
-            gyro: [
-                i16::from_le_bytes([sample[6], sample[7]]),
-                i16::from_le_bytes([sample[8], sample[9]]),
-                i16::from_le_bytes([sample[10], sample[11]]),
-            ],
+    // Each 60 Hz full report carries three 180 Hz IMU samples. Averaging all
+    // populated samples preserves the exact integrated rotation across the
+    // report period and reduces high-frequency gyro noise.
+    let mut accel_sum = [0i32; 3];
+    let mut gyro_sum = [0i32; 3];
+    let mut sample_count = 0i32;
+    for sample in data[13..49].chunks_exact(12) {
+        if sample.iter().all(|byte| *byte == 0) {
+            continue;
+        }
+        for axis in 0..3 {
+            accel_sum[axis] +=
+                i32::from(i16::from_le_bytes([sample[axis * 2], sample[axis * 2 + 1]]));
+            gyro_sum[axis] += i32::from(i16::from_le_bytes([
+                sample[6 + axis * 2],
+                sample[7 + axis * 2],
+            ]));
+        }
+        sample_count += 1;
+    }
+    let imu = (sample_count > 0).then(|| {
+        let round_div = |sum: i32| -> i16 {
+            let half = sample_count / 2;
+            let rounded = if sum >= 0 { sum + half } else { sum - half } / sample_count;
+            rounded.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+        };
+        ImuSample {
+            accel: accel_sum.map(round_div),
+            gyro: gyro_sum.map(round_div),
             received_at: Instant::now(),
-        })
-    } else {
-        None
-    };
+            calibration: None,
+        }
+    });
 
     Some(ParsedReport {
         buttons,
@@ -384,8 +451,9 @@ mod tests {
     }
 
     #[test]
-    fn full_report_uses_the_most_recent_populated_imu_sample() {
+    fn full_report_averages_populated_imu_samples() {
         let mut data = report();
+        // Sample 0: gyro_x = 12, Sample 1: empty (ignored), Sample 2: gyro_x = 34
         data[19..21].copy_from_slice(&12_i16.to_le_bytes());
         data[43..45].copy_from_slice(&34_i16.to_le_bytes());
         let read = |data: &[u8]| {
@@ -395,9 +463,46 @@ mod tests {
                 .unwrap()
                 .gyro[0]
         };
-        assert_eq!(read(&data), 34);
+        // Average of 12 and 34 is 23.
+        assert_eq!(read(&data), 23);
+        // Add sample 1 = 23 -> average of (12, 23, 34) is 23.
+        data[31..33].copy_from_slice(&23_i16.to_le_bytes());
+        assert_eq!(read(&data), 23);
+        // Only sample 0 populated -> returns 12 directly.
+        data[31..33].fill(0);
         data[43..45].fill(0);
         assert_eq!(read(&data), 12);
+    }
+
+    #[test]
+    fn imu_calibration_decodes_valid_spi_block_and_rejects_corrupt_data() {
+        let mut raw = [0u8; 24];
+        let write_i16 = |buf: &mut [u8], off: usize, val: i16| {
+            buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        };
+        // accel_origin = [10, -20, 30], accel_coeff = [16394, 16364, 16414] (span = 16384)
+        for (i, (orig, coeff)) in [(10, 16394), (-20, 16364), (30, 16414)]
+            .into_iter()
+            .enumerate()
+        {
+            write_i16(&mut raw, i * 2, orig);
+            write_i16(&mut raw, 6 + i * 2, coeff);
+        }
+        // gyro_origin = [25, -15, 40], gyro_coeff = [13396, 13356, 13411] (span = 13371)
+        for (i, (orig, coeff)) in [(25, 13396), (-15, 13356), (40, 13411)]
+            .into_iter()
+            .enumerate()
+        {
+            write_i16(&mut raw, 12 + i * 2, orig);
+            write_i16(&mut raw, 18 + i * 2, coeff);
+        }
+        let cal = ImuCalibration::decode(&raw).unwrap();
+        assert_eq!(cal.gyro_origin, [25, -15, 40]);
+        assert!((cal.accel_g_per_lsb()[0] - (1.0 / 4096.0)).abs() < 1e-6);
+        assert!((cal.gyro_dps_per_lsb()[0] - (936.0 / 13371.0)).abs() < 1e-6);
+
+        assert!(ImuCalibration::decode(&[0xFF; 24]).is_none());
+        assert!(ImuCalibration::decode(&[0x00; 24]).is_none());
     }
 
     #[test]

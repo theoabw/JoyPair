@@ -419,7 +419,16 @@ impl PairingApp {
             body.push(
                 div()
                     .pt_1()
-                    .child(theme::section_label("PAIRED (SLEEPING)"))
+                    .flex()
+                    .flex_col()
+                    .gap_0()
+                    .child(theme::section_label("PAIRED TO THIS ADAPTER (SLEEPING)"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::palette().subtle))
+                            .child("Pairings are stored per Bluetooth adapter. If you paired a controller to another adapter or console, use + Pair Joy-Con and hold SYNC."),
+                    )
                     .into_any_element(),
             );
             for entry in sleeping {
@@ -1987,9 +1996,10 @@ impl PairingApp {
         }
         match self.settings.config.mode {
             AppMode::DirectHci => {
-                // Hand ViGEmBus ownership to DirectHciService while in Instant Wake Mode.
+                // Hand virtual gamepad and DSU server ownership to DirectHciService while in Instant Wake Mode.
                 let mut native_input = self.input_settings();
                 native_input.virtual_gamepad = false;
+                native_input.dsu_server = false;
                 self.input.update_settings(native_input);
 
                 self.direct_hci.update_input_settings(self.input_settings());
@@ -2113,7 +2123,12 @@ impl PairingApp {
         let _ = config.save();
         self.settings.config = config;
         self.direct_hci.restore_windows_bluetooth(instance_id);
-        self.input.update_settings(self.input_settings());
+        let mut native_input = self.input_settings();
+        if self.settings.config.mode == AppMode::DirectHci {
+            native_input.virtual_gamepad = false;
+            native_input.dsu_server = false;
+        }
+        self.input.update_settings(native_input);
         cx.notify();
     }
 
@@ -2154,6 +2169,9 @@ impl PairingApp {
                     .text_color(rgb(theme::palette().yellow))
                     .child(warning),
             )
+            .child(theme::muted(
+                "Note: Joy-Con pairings are bound to one Bluetooth adapter at a time. If your controllers were paired to another adapter, Windows Bluetooth, or a Switch, pair them again with SYNC after switching.",
+            ))
             .child(theme::muted(if cfg!(target_os = "linux") {
                 "JoyPair will ask for your password once (Polkit) to power off this adapter via `btmgmt`, grant itself CAP_NET_ADMIN (`setcap`), enable `/dev/uhid` & `/dev/uinput` (`70-joypair.rules`), and automatically restart. You can restore BlueZ anytime in one click."
             } else {

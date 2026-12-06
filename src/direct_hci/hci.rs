@@ -27,17 +27,23 @@ use super::{
 };
 use crate::{
     bluetooth::Side,
-    input::{ControllerKind, StickCalibration},
+    input::{ControllerKind, ImuCalibration, StickCalibration},
 };
 
 const SPI_READ: u8 = 0x10;
-// Read the adjacent left and right stick records together. User records each
-// start with a two-byte validity marker.
+// Read the adjacent left and right stick records together, plus factory/user
+// 6-axis IMU calibration. User records each start with a two-byte validity marker.
 const FACTORY_STICKS: [u8; 5] = [0x3D, 0x60, 0, 0, 18];
 const USER_STICKS: [u8; 5] = [0x10, 0x80, 0, 0, 22];
+const FACTORY_IMU: [u8; 5] = [0x20, 0x60, 0, 0, 24];
+const USER_IMU: [u8; 5] = [0x26, 0x80, 0, 0, 26];
 
 fn decode_user_stick(side: Side, record: &[u8]) -> Option<StickCalibration> {
     StickCalibration::decode(side, record.strip_prefix(&[0xB2, 0xA1])?)
+}
+
+fn decode_user_imu(record: &[u8]) -> Option<ImuCalibration> {
+    ImuCalibration::decode(record.strip_prefix(&[0xB2, 0xA1])?)
 }
 
 // HCI Command Opcodes
@@ -61,6 +67,8 @@ pub const OPCODE_SET_EVENT_MASK: u16 = 0x0C01;
 pub const OPCODE_RESET: u16 = 0x0C03;
 pub const OPCODE_WRITE_SCAN_ENABLE: u16 = 0x0C1A;
 pub const OPCODE_WRITE_PAGE_SCAN_ACTIVITY: u16 = 0x0C1C;
+pub const OPCODE_WRITE_AUTOMATIC_FLUSH_TIMEOUT: u16 = 0x0C28;
+pub const OPCODE_WRITE_LINK_SUPERVISION_TIMEOUT: u16 = 0x0C37;
 pub const OPCODE_WRITE_PAGE_SCAN_TYPE: u16 = 0x0C47;
 pub const OPCODE_WRITE_SIMPLE_PAIRING_MODE: u16 = 0x0C56;
 
@@ -77,6 +85,10 @@ pub const EVT_AUTHENTICATION_COMPLETE: u8 = 0x06;
 pub const EVT_ENCRYPTION_CHANGE: u8 = 0x08;
 pub const EVT_COMMAND_COMPLETE: u8 = 0x0E;
 pub const EVT_COMMAND_STATUS: u8 = 0x0F;
+pub const EVT_HARDWARE_ERROR: u8 = 0x10;
+pub const EVT_ROLE_CHANGE: u8 = 0x12;
+pub const EVT_NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
+pub const EVT_MODE_CHANGE: u8 = 0x14;
 pub const EVT_LINK_KEY_REQUEST: u8 = 0x17;
 pub const EVT_LINK_KEY_NOTIFICATION: u8 = 0x18;
 pub const EVT_INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
@@ -130,6 +142,12 @@ struct Connection {
     player_led: u8,
     left_calibration: Option<StickCalibration>,
     right_calibration: Option<StickCalibration>,
+    imu_calibration: Option<ImuCalibration>,
+    /// Unacknowledged host-to-controller ACL TX packets on this handle, tracked
+    /// via `EVT_NUMBER_OF_COMPLETED_PACKETS` (0x13) so rumble bursts never
+    /// overflow small adapter USB Bulk OUT FIFOs (e.g. RTL8761B).
+    in_flight_acl: u16,
+    last_acl_tx_at: Option<Instant>,
 }
 
 impl Connection {
@@ -162,6 +180,9 @@ impl Connection {
             player_led,
             left_calibration: None,
             right_calibration: None,
+            imu_calibration: None,
+            in_flight_acl: 0,
+            last_acl_tx_at: None,
         }
     }
 
@@ -188,9 +209,12 @@ impl Connection {
         self.setup_queue
             .push_back((SPI_READ, FACTORY_STICKS.to_vec()));
         self.setup_queue.push_back((SPI_READ, USER_STICKS.to_vec()));
+        self.setup_queue
+            .push_back((SPI_READ, FACTORY_IMU.to_vec()));
+        self.setup_queue.push_back((SPI_READ, USER_IMU.to_vec()));
     }
 
-    fn apply_stick_calibration_reply(&mut self, data: &[u8]) {
+    fn apply_spi_calibration_reply(&mut self, data: &[u8]) {
         if let Some(block) = data
             .strip_prefix(&FACTORY_STICKS)
             .and_then(|block| block.get(..18))
@@ -205,6 +229,16 @@ impl Connection {
                 decode_user_stick(Side::Left, &block[..11]).or(self.left_calibration);
             self.right_calibration =
                 decode_user_stick(Side::Right, &block[11..]).or(self.right_calibration);
+        } else if let Some(block) = data
+            .strip_prefix(&FACTORY_IMU)
+            .and_then(|block| block.get(..24))
+        {
+            self.imu_calibration = ImuCalibration::decode(block).or(self.imu_calibration);
+        } else if let Some(block) = data
+            .strip_prefix(&USER_IMU)
+            .and_then(|block| block.get(..26))
+        {
+            self.imu_calibration = decode_user_imu(block).or(self.imu_calibration);
         }
     }
 }
@@ -222,9 +256,28 @@ enum InitPhase {
     Ready,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanMode {
+    /// Inquiry + Page Scan (`0x03`), fast interlaced.
+    Pairing,
+    /// Page Scan (`0x02`), fast interlaced (0x0080 / 0x0024) for ~210 ms wakes.
+    FastWake,
+    /// Page Scan (`0x02`), light standard (0x0200 / 0x0012, ~3.5% duty cycle)
+    /// when multiple controllers are already active so active links aren't starved.
+    LightWake,
+    /// Page & Inquiry Scan off (`0x00`, 0% radio overhead) when all paired
+    /// controllers are already connected and playing.
+    Playing,
+}
+
 /// Core Bluetooth Classic HCI + L2CAP + Joy-Con host.
 pub struct HciHost {
     init_phase: InitPhase,
+    scan_mode: ScanMode,
+    /// Whether the adapter currently has Fast Interlaced Page Scan parameters
+    /// (`0x01`, `0x0080 / 0x0024`) programmed, as opposed to `LightWake`
+    /// standard parameters (`0x00`, `0x0200 / 0x0012`).
+    fast_page_scan_params: bool,
     local_addr: Option<BdAddr>,
     store: KeyStore,
     load_store_from_disk: bool,
@@ -248,6 +301,12 @@ impl HciHost {
     pub fn new(pairing_enabled: bool) -> Self {
         Self {
             init_phase: InitPhase::Reset,
+            scan_mode: if pairing_enabled {
+                ScanMode::Pairing
+            } else {
+                ScanMode::FastWake
+            },
+            fast_page_scan_params: true,
             local_addr: None,
             store: KeyStore::in_memory(),
             load_store_from_disk: true,
@@ -382,9 +441,20 @@ impl HciHost {
         self.events.drain(..)
     }
 
-    /// Kick off controller initialization (`HCI_Reset` onwards).
+    /// Kick off (or re-run) controller initialization (`HCI_Reset` onwards).
     pub fn start(&mut self, transport: &mut dyn HciTransport) -> Result<(), String> {
         self.init_phase = InitPhase::Reset;
+        self.scan_mode = if self.pairing_enabled {
+            ScanMode::Pairing
+        } else {
+            ScanMode::FastWake
+        };
+        self.fast_page_scan_params = true;
+        self.inquiry_active = false;
+        self.connecting_addrs.clear();
+        self.pending_wake_start.clear();
+        self.connections.clear();
+        self.early_acl.clear();
         transport.send_cmd(OPCODE_RESET, &[])
     }
 
@@ -402,13 +472,93 @@ impl HciHost {
             return Ok(());
         }
         if enabled {
-            transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x03])?;
+            self.update_scan_mode(transport)?;
             self.start_inquiry_if_needed(transport)?;
         } else {
             self.stop_inquiry_if_active(transport)?;
-            transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x02])?;
+            self.update_scan_mode(transport)?;
         }
         Ok(())
+    }
+
+    fn desired_scan_mode(&self) -> ScanMode {
+        if self.pairing_enabled {
+            return ScanMode::Pairing;
+        }
+        let ready_count = self.connections.values().filter(|c| c.hid_ready).count();
+        let stored_count = self.store.len();
+        if stored_count > 0 && ready_count >= stored_count {
+            ScanMode::Playing
+        } else if ready_count >= 2 {
+            ScanMode::LightWake
+        } else {
+            ScanMode::FastWake
+        }
+    }
+
+    /// Adapt Page Scan duty cycle to active controller state. Fast Interlaced
+    /// Page Scan (`0x0080 / 0x0024`) uses ~56% of radio airtime (great for ~210 ms
+    /// wakes when idle, but starves active links and triggers LMP 0x22 timeouts
+    /// on single-antenna dongles like RTL8761B if left on while playing).
+    fn update_scan_mode(&mut self, transport: &mut dyn HciTransport) -> Result<(), String> {
+        if !self.is_ready() {
+            return Ok(());
+        }
+        let desired = self.desired_scan_mode();
+        if desired == self.scan_mode {
+            return Ok(());
+        }
+        self.scan_mode = desired;
+        match desired {
+            ScanMode::Playing => {
+                transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x00])?;
+            }
+            ScanMode::LightWake => {
+                // Standard (non-interlaced) 320 ms interval / 11.25 ms window (~3.5% duty cycle).
+                transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_TYPE, &[0x00])?;
+                let mut p = [0u8; 4];
+                p[0..2].copy_from_slice(&0x0200u16.to_le_bytes());
+                p[2..4].copy_from_slice(&0x0012u16.to_le_bytes());
+                transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, &p)?;
+                self.fast_page_scan_params = false;
+                transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x02])?;
+            }
+            ScanMode::FastWake | ScanMode::Pairing => {
+                if !self.fast_page_scan_params {
+                    transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_TYPE, &[0x01])?;
+                    let mut p = [0u8; 4];
+                    p[0..2].copy_from_slice(&0x0080u16.to_le_bytes());
+                    p[2..4].copy_from_slice(&0x0024u16.to_le_bytes());
+                    transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, &p)?;
+                    self.fast_page_scan_params = true;
+                }
+                let scan_byte = if desired == ScanMode::Pairing { 0x03 } else { 0x02 };
+                transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[scan_byte])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Proactively disconnect a controller whose link has gone completely silent
+    /// (e.g. wedged in a 30-second LMP timeout) so it can re-page immediately.
+    pub fn disconnect_addr(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        addr: BdAddr,
+    ) -> Result<bool, String> {
+        let Some(handle) = self
+            .connections
+            .values()
+            .find(|c| c.addr == addr)
+            .map(|c| c.handle)
+        else {
+            return Ok(false);
+        };
+        let mut p = [0u8; 3];
+        p[0..2].copy_from_slice(&handle.to_le_bytes());
+        p[2] = 0x13; // Remote User Terminated Connection
+        transport.send_cmd(OPCODE_DISCONNECT, &p)?;
+        Ok(true)
     }
 
     /// Send Joy-Con sleep (`0x06 0x00`) to all currently connected controllers.
@@ -435,19 +585,45 @@ impl HciHost {
                 count += 1;
             }
         }
+        if count > 0 && matches!(self.scan_mode, ScanMode::Playing | ScanMode::LightWake) {
+            // Re-enable Fast Interlaced Page Scan immediately so the sleeping
+            // controllers can wake right back up on any button press.
+            if !self.fast_page_scan_params {
+                transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_TYPE, &[0x01])?;
+                let mut p = [0u8; 4];
+                p[0..2].copy_from_slice(&0x0080u16.to_le_bytes());
+                p[2..4].copy_from_slice(&0x0024u16.to_le_bytes());
+                transport.send_cmd(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, &p)?;
+                self.fast_page_scan_params = true;
+            }
+            self.scan_mode = ScanMode::FastWake;
+            transport.send_cmd(OPCODE_WRITE_SCAN_ENABLE, &[0x02])?;
+        }
         Ok(count)
     }
 
-    /// Poll one packet from the transport and advance timed Joy-Con setup steps.
+    /// Wait for the first inbound packet (up to `timeout_ms`), then drain any
+    /// additional already-queued packets without blocking so multi-fragment ACL
+    /// frames and simultaneous dual Joy-Con reports never build up a backlog.
     pub fn step(
         &mut self,
         transport: &mut dyn HciTransport,
         timeout_ms: u32,
     ) -> Result<(), String> {
+        const MAX_PACKETS_PER_STEP: usize = 32;
         if let Some(packet) = transport.poll_packet(timeout_ms)? {
             match packet {
                 HciInbound::Event(evt) => self.handle_event(transport, &evt)?,
                 HciInbound::Acl(acl) => self.handle_acl(transport, &acl)?,
+            }
+            for _ in 1..MAX_PACKETS_PER_STEP {
+                let Some(next) = transport.poll_packet(0)? else {
+                    break;
+                };
+                match next {
+                    HciInbound::Event(evt) => self.handle_event(transport, &evt)?,
+                    HciInbound::Acl(acl) => self.handle_acl(transport, &acl)?,
+                }
             }
         }
         self.flush_setup_queues(transport)?;
@@ -552,6 +728,31 @@ impl HciHost {
             EVT_USER_CONFIRMATION_REQUEST => self.handle_user_confirm_request(transport, params)?,
             EVT_AUTHENTICATION_COMPLETE => self.handle_auth_complete(transport, params)?,
             EVT_ENCRYPTION_CHANGE => self.handle_encryption_change(transport, params)?,
+            EVT_HARDWARE_ERROR if !params.is_empty() => {
+                self.events.push_back(DirectHciEvent::Log(format!(
+                    "HCI Hardware Error: code=0x{:02X}",
+                    params[0]
+                )));
+            }
+            EVT_ROLE_CHANGE if params.len() >= 8 => {
+                let status = params[0];
+                let mut le = [0u8; 6];
+                le.copy_from_slice(&params[1..7]);
+                let addr = BdAddr::from_le_bytes(le);
+                let role = if params[7] == 0x00 { "Master" } else { "Slave" };
+                self.events.push_back(DirectHciEvent::Log(format!(
+                    "Role change for {addr}: {role} (status=0x{status:02X})"
+                )));
+            }
+            EVT_MODE_CHANGE if params.len() >= 6 => {
+                let status = params[0];
+                let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
+                let mode = params[3];
+                self.events.push_back(DirectHciEvent::Log(format!(
+                    "Mode change on h=0x{handle:04X}: mode=0x{mode:02X} (status=0x{status:02X})"
+                )));
+            }
+            EVT_NUMBER_OF_COMPLETED_PACKETS => self.handle_num_completed_packets(params),
             _ => {}
         }
         Ok(())
@@ -628,6 +829,12 @@ impl HciHost {
             }
             (InitPhase::WriteScanEnable, OPCODE_WRITE_SCAN_ENABLE) => {
                 self.init_phase = InitPhase::Ready;
+                self.scan_mode = if self.pairing_enabled {
+                    ScanMode::Pairing
+                } else {
+                    ScanMode::FastWake
+                };
+                self.fast_page_scan_params = true;
                 if let Some(local_addr) = self.local_addr {
                     self.events.push_back(DirectHciEvent::AdapterReady { local_addr });
                 }
@@ -789,6 +996,11 @@ impl HciHost {
             return Ok(());
         }
 
+        // Evict any zombie handle for the same controller address if the
+        // controller reconnected before EVT_DISCONNECTION_COMPLETE arrived,
+        // so player LEDs and connection state stay accurate.
+        self.connections.retain(|h, c| *h == handle || c.addr != addr);
+
         let known_kind = self.store.get(addr).and_then(|s| s.kind);
         let player_led = self.compute_player_led(
             handle,
@@ -803,7 +1015,21 @@ impl HciHost {
         lp[2..4].copy_from_slice(&0x0000u16.to_le_bytes());
         transport.send_cmd(OPCODE_WRITE_LINK_POLICY_SETTINGS, &lp)?;
 
+        // Bound outbound ACL retries (e.g. rumble) to 100 ms (160 * 0.625 ms)
+        // so a stale packet during a brief RF fade expires instead of wedging TX.
+        let mut flush = [0u8; 4];
+        flush[0..2].copy_from_slice(&handle.to_le_bytes());
+        flush[2..4].copy_from_slice(&0x00A0u16.to_le_bytes());
+        transport.send_cmd(OPCODE_WRITE_AUTOMATIC_FLUSH_TIMEOUT, &flush)?;
+
         if outgoing {
+            // Set a 5.0 s (8000 * 0.625 ms) Link Supervision Timeout while the
+            // host is master so a dropped link emits Disconnection Complete
+            // cleanly instead of lingering as a zombie handle.
+            let mut lst = [0u8; 4];
+            lst[0..2].copy_from_slice(&handle.to_le_bytes());
+            lst[2..4].copy_from_slice(&0x1F40u16.to_le_bytes());
+            transport.send_cmd(OPCODE_WRITE_LINK_SUPERVISION_TIMEOUT, &lst)?;
             // Trigger SSP Just Works authentication & link key generation.
             transport.send_cmd(OPCODE_AUTHENTICATION_REQUESTED, &handle.to_le_bytes())?;
         }
@@ -854,6 +1080,7 @@ impl HciHost {
                 reason,
             });
         }
+        self.update_scan_mode(transport)?;
         self.start_inquiry_if_needed(transport)?;
         Ok(())
     }
@@ -988,6 +1215,25 @@ impl HciHost {
             transport.send_cmd(OPCODE_SET_CONNECTION_ENCRYPTION, &p)?;
         }
         Ok(())
+    }
+
+    fn handle_num_completed_packets(&mut self, params: &[u8]) {
+        if params.is_empty() {
+            return;
+        }
+        let count = params[0] as usize;
+        if params.len() < 1 + count * 4 {
+            return;
+        }
+        for i in 0..count {
+            let off = 1 + i * 2;
+            let handle = u16::from_le_bytes([params[off], params[off + 1]]) & 0x0FFF;
+            let num_off = 1 + count * 2 + i * 2;
+            let completed = u16::from_le_bytes([params[num_off], params[num_off + 1]]);
+            if let Some(conn) = self.connections.get_mut(&handle) {
+                conn.in_flight_acl = conn.in_flight_acl.saturating_sub(completed);
+            }
+        }
     }
 
     fn handle_encryption_change(
@@ -1235,6 +1481,7 @@ impl HciHost {
                 kind,
                 reconnect_ms,
             });
+            self.update_scan_mode(transport)?;
             self.start_inquiry_if_needed(transport)?;
         }
         Ok(())
@@ -1242,24 +1489,51 @@ impl HciHost {
 
     /// Send a raw 8-byte Joy-Con HD Rumble payload (`OUTPUT 0x10`) over the
     /// open L2CAP HID-Interrupt channel.
+    ///
+    /// Returns `Ok(true)` if sent (or controller not connected), or `Ok(false)`
+    /// if the adapter's ACL TX buffer is currently busy and the caller should
+    /// defer rumble until `EVT_NUMBER_OF_COMPLETED_PACKETS` frees a slot.
     pub fn send_rumble(
         &mut self,
         transport: &mut dyn HciTransport,
         addr: BdAddr,
         rumble: [u8; 8],
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        const MAX_INFLIGHT_RUMBLE_PER_CONN: u16 = 2;
+        const MAX_TOTAL_INFLIGHT_ACL: u16 = 6;
+        const INFLIGHT_STALE_TIMEOUT: Duration = Duration::from_millis(500);
+
+        let now = Instant::now();
+        for conn in self.connections.values_mut() {
+            if conn.in_flight_acl > 0
+                && conn
+                    .last_acl_tx_at
+                    .is_some_and(|at| now.duration_since(at) >= INFLIGHT_STALE_TIMEOUT)
+            {
+                conn.in_flight_acl = 0;
+            }
+        }
+        let total_inflight: u16 = self.connections.values().map(|c| c.in_flight_acl).sum();
         let Some(conn) = self
             .connections
             .values_mut()
             .find(|c| c.addr == addr && c.hid_ready && c.interrupt.remote_cid != 0)
         else {
-            return Ok(());
+            return Ok(true);
         };
+        if conn.in_flight_acl >= MAX_INFLIGHT_RUMBLE_PER_CONN
+            || total_inflight >= MAX_TOTAL_INFLIGHT_ACL
+        {
+            return Ok(false);
+        }
         let pkt_num = conn.packet_num;
         conn.packet_num = (conn.packet_num + 1) & 0x0F;
         let payload = l2cap::build_joycon_rumble(pkt_num, rumble);
         let frame = l2cap::wrap_l2cap(conn.interrupt.remote_cid, &payload);
-        transport.send_acl(conn.handle, 0x00, &frame)
+        transport.send_acl(conn.handle, 0x00, &frame)?;
+        conn.in_flight_acl = conn.in_flight_acl.saturating_add(1);
+        conn.last_acl_tx_at = Some(now);
+        Ok(true)
     }
 
     /// Forward a raw HID Interrupt OUTPUT report (without the `0xA2` Bluetooth
@@ -1421,7 +1695,7 @@ impl HciHost {
                     conn.last_ack_at = Some(Instant::now());
                 }
                 if was_ours && subcmd == SPI_READ && ack == 0x90 {
-                    conn.apply_stick_calibration_reply(&data);
+                    conn.apply_spi_calibration_reply(&data);
                 } else if subcmd == 0x02
                     && let Some(detected) = l2cap::kind_from_device_info_reply(&data)
                 {
@@ -1474,6 +1748,9 @@ impl HciHost {
                     && let Some(calibration) = conn.right_calibration
                 {
                     report.right_stick = calibration.apply(report.right_stick);
+                }
+                if let (Some(imu), Some(calibration)) = (report.imu.as_mut(), conn.imu_calibration) {
+                    imu.calibration = Some(calibration);
                 }
                 self.events.push_back(DirectHciEvent::InputReport {
                     addr: conn_addr,
@@ -1735,15 +2012,19 @@ mod tests {
             Some(&(OPCODE_ACCEPT_CONNECTION_REQUEST, expected_accept))
         );
 
-        // 2. Connection Complete -> Link Policy 0x0000
+        // 2. Connection Complete -> Link Policy 0x0000 + 100 ms Automatic Flush Timeout
         let mut conn_comp = vec![EVT_CONNECTION_COMPLETE, 11, 0x00, 0x01, 0x00];
         conn_comp.extend_from_slice(&jc.to_le_bytes());
         conn_comp.extend_from_slice(&[0x01, 0x00]);
         t.inbound.push_back(HciInbound::Event(conn_comp));
         host.step(&mut t, 0).unwrap();
         assert_eq!(
+            t.sent_cmds[t.sent_cmds.len() - 2],
+            (OPCODE_WRITE_LINK_POLICY_SETTINGS, vec![0x01, 0x00, 0x00, 0x00])
+        );
+        assert_eq!(
             t.sent_cmds.last(),
-            Some(&(OPCODE_WRITE_LINK_POLICY_SETTINGS, vec![0x01, 0x00, 0x00, 0x00]))
+            Some(&(OPCODE_WRITE_AUTOMATIC_FLUSH_TIMEOUT, vec![0x01, 0x00, 0xA0, 0x00]))
         );
 
         // 3. Link Key Request -> Link Key Reply
@@ -1846,5 +2127,256 @@ mod tests {
             .collect();
         assert_eq!(create_cmds.len(), 1);
         assert_eq!(&create_cmds[0].1[0..6], &joycon.to_le_bytes());
+    }
+
+    #[test]
+    fn imu_calibration_attaches_to_input_reports_and_prefers_valid_user_data() {
+        let mut host = HciHost::with_store(KeyStore::in_memory(), false);
+        let addr = BdAddr::parse("02:AA:BB:CC:DD:01").unwrap();
+        let mut conn =
+            Connection::new(1, addr, false, Some(ControllerKind::JoyConRight), None, 1);
+        conn.interrupt.local_cid = 0x41;
+        conn.inflight_subcmd = Some((SPI_READ, FACTORY_IMU.to_vec(), Instant::now(), 1));
+        host.connections.insert(1, conn);
+
+        let build_cal = |gyro_origin: [i16; 3]| -> [u8; 24] {
+            let mut out = [0u8; 24];
+            let put = |buf: &mut [u8], off: usize, vals: [i16; 3]| {
+                for (i, v) in vals.into_iter().enumerate() {
+                    buf[off + i * 2..off + i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+                }
+            };
+            put(&mut out, 0, [0, 0, 0]);
+            put(&mut out, 6, [16384, 16384, 16384]);
+            put(&mut out, 12, gyro_origin);
+            put(
+                &mut out,
+                18,
+                gyro_origin.map(|o| o.saturating_add(13371)),
+            );
+            out
+        };
+
+        let mut factory = vec![0; 15];
+        factory[0] = 0x21;
+        factory[13] = 0x90;
+        factory[14] = SPI_READ;
+        factory.extend_from_slice(&FACTORY_IMU);
+        factory.extend_from_slice(&build_cal([15, -25, 35]));
+        host.handle_l2cap_data(1, 0x41, &factory).unwrap();
+        assert_eq!(
+            host.connections[&1].imu_calibration.unwrap().gyro_origin,
+            [15, -25, 35]
+        );
+
+        host.connections.get_mut(&1).unwrap().inflight_subcmd =
+            Some((SPI_READ, USER_IMU.to_vec(), Instant::now(), 1));
+        let mut user = factory[..15].to_vec();
+        user.extend_from_slice(&USER_IMU);
+        user.extend_from_slice(&[0xB2, 0xA1]);
+        user.extend_from_slice(&build_cal([42, -10, 5]));
+        host.handle_l2cap_data(1, 0x41, &user).unwrap();
+        assert_eq!(
+            host.connections[&1].imu_calibration.unwrap().gyro_origin,
+            [42, -10, 5]
+        );
+
+        let mut input = [0; 49];
+        input[0] = 0x30;
+        input[19..21].copy_from_slice(&42_i16.to_le_bytes());
+        host.handle_l2cap_data(1, 0x41, &input).unwrap();
+        let imu = host
+            .events
+            .iter()
+            .find_map(|event| match event {
+                DirectHciEvent::InputReport { report, .. } => report.imu,
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(imu.calibration.unwrap().gyro_origin, [42, -10, 5]);
+    }
+
+    #[test]
+    fn step_drains_multiple_queued_packets_in_one_call() {
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(KeyStore::in_memory(), false);
+        host.init_phase = InitPhase::Ready;
+
+        let addr = BdAddr::parse("02:AA:BB:CC:DD:02").unwrap();
+        let mut conn =
+            Connection::new(1, addr, false, Some(ControllerKind::JoyConLeft), None, 1);
+        conn.interrupt.local_cid = 0x41;
+        host.connections.insert(1, conn);
+
+        let mut raw = [0u8; 50];
+        raw[0] = 0xA1;
+        raw[1] = 0x30;
+        for _ in 0..3 {
+            t.push_acl_l2cap(1, l2cap::wrap_l2cap(0x41, &raw));
+        }
+
+        host.step(&mut t, 0).unwrap();
+        assert!(t.inbound.is_empty());
+        let reports = host
+            .drain_events()
+            .filter(|e| matches!(e, DirectHciEvent::InputReport { .. }))
+            .count();
+        assert_eq!(reports, 3);
+    }
+
+    #[test]
+    fn rumble_respects_acl_flow_control_until_completed_packets_event() {
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(KeyStore::in_memory(), false);
+        host.init_phase = InitPhase::Ready;
+
+        let addr = BdAddr::parse("02:AA:BB:CC:DD:03").unwrap();
+        let mut conn =
+            Connection::new(1, addr, false, Some(ControllerKind::JoyConRight), None, 1);
+        conn.hid_ready = true;
+        conn.interrupt.remote_cid = 0x45;
+        host.connections.insert(1, conn);
+
+        let rumble = [0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40];
+        assert!(host.send_rumble(&mut t, addr, rumble).unwrap());
+        assert!(host.send_rumble(&mut t, addr, rumble).unwrap());
+        // Third consecutive rumble without completion is deferred instead of overflowing ACL TX.
+        assert!(!host.send_rumble(&mut t, addr, rumble).unwrap());
+        assert_eq!(t.sent_acls.len(), 2);
+
+        // Controller reports 2 completed ACL packets on handle 1.
+        t.inbound.push_back(HciInbound::Event(vec![
+            EVT_NUMBER_OF_COMPLETED_PACKETS,
+            5,
+            1, // num_handles
+            0x01,
+            0x00, // handle 1
+            0x02,
+            0x00, // 2 completed packets
+        ]));
+        host.step(&mut t, 0).unwrap();
+
+        assert!(host.send_rumble(&mut t, addr, rumble).unwrap());
+        assert_eq!(t.sent_acls.len(), 3);
+    }
+
+    #[test]
+    fn disables_page_scan_when_all_paired_controllers_connect_and_restores_on_disconnect() {
+        let jc = BdAddr::parse("02:AA:BB:CC:DD:04").unwrap();
+        let mut store = KeyStore::in_memory();
+        store
+            .upsert(jc, LinkKey([0x11; 16]), 0x04, Some(ControllerKind::JoyConLeft))
+            .unwrap();
+
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(store, false);
+        host.init_phase = InitPhase::Ready;
+        host.scan_mode = ScanMode::FastWake;
+
+        let mut conn = Connection::new(1, jc, false, Some(ControllerKind::JoyConLeft), None, 1);
+        conn.control = L2capChannel {
+            local_cid: 0x40,
+            remote_cid: 0x40,
+            local_conf_done: true,
+            remote_conf_done: true,
+        };
+        conn.interrupt = L2capChannel {
+            local_cid: 0x41,
+            remote_cid: 0x41,
+            local_conf_done: true,
+            remote_conf_done: true,
+        };
+        host.connections.insert(1, conn);
+        host.check_hid_channels_ready(&mut t, 1).unwrap();
+
+        assert_eq!(host.scan_mode, ScanMode::Playing);
+        assert_eq!(t.sent_cmds.last(), Some(&(OPCODE_WRITE_SCAN_ENABLE, vec![0x00])));
+
+        // Disconnecting restores FastWake page scan immediately.
+        let disc = vec![EVT_DISCONNECTION_COMPLETE, 4, 0x00, 0x01, 0x00, 0x13];
+        t.inbound.push_back(HciInbound::Event(disc));
+        host.step(&mut t, 0).unwrap();
+
+        assert_eq!(host.scan_mode, ScanMode::FastWake);
+        assert_eq!(t.sent_cmds.last(), Some(&(OPCODE_WRITE_SCAN_ENABLE, vec![0x02])));
+    }
+
+    #[test]
+    fn restores_fast_page_scan_params_after_light_wake_to_playing_to_fast_wake() {
+        let jc1 = BdAddr::parse("02:AA:BB:CC:DD:11").unwrap();
+        let jc2 = BdAddr::parse("02:AA:BB:CC:DD:12").unwrap();
+        let pro = BdAddr::parse("02:AA:BB:CC:DD:13").unwrap();
+        let mut store = KeyStore::in_memory();
+        for (addr, kind) in [
+            (jc1, ControllerKind::JoyConLeft),
+            (jc2, ControllerKind::JoyConRight),
+            (pro, ControllerKind::ProController),
+        ] {
+            store.upsert(addr, LinkKey([0x22; 16]), 0x04, Some(kind)).unwrap();
+        }
+
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(store, false);
+        host.init_phase = InitPhase::Ready;
+        host.scan_mode = ScanMode::FastWake;
+
+        let make_ready = |handle: u16, addr: BdAddr, kind: ControllerKind| {
+            let mut conn = Connection::new(handle, addr, false, Some(kind), None, 1);
+            conn.control = L2capChannel {
+                local_cid: 0x40,
+                remote_cid: 0x40,
+                local_conf_done: true,
+                remote_conf_done: true,
+            };
+            conn.interrupt = L2capChannel {
+                local_cid: 0x41,
+                remote_cid: 0x41,
+                local_conf_done: true,
+                remote_conf_done: true,
+            };
+            conn
+        };
+
+        host.connections.insert(1, make_ready(1, jc1, ControllerKind::JoyConLeft));
+        host.check_hid_channels_ready(&mut t, 1).unwrap();
+        assert_eq!(host.scan_mode, ScanMode::FastWake);
+
+        // 2 of 3 connected -> LightWake (standard non-interlaced scan).
+        host.connections.insert(2, make_ready(2, jc2, ControllerKind::JoyConRight));
+        host.check_hid_channels_ready(&mut t, 2).unwrap();
+        assert_eq!(host.scan_mode, ScanMode::LightWake);
+        assert!(!host.fast_page_scan_params);
+
+        // 3 of 3 connected -> Playing (scan off, hardware still holds LightWake params).
+        host.connections.insert(3, make_ready(3, pro, ControllerKind::ProController));
+        host.check_hid_channels_ready(&mut t, 3).unwrap();
+        assert_eq!(host.scan_mode, ScanMode::Playing);
+        assert!(!host.fast_page_scan_params);
+
+        // Disconnect 2 controllers -> back to FastWake; must reprogram fast interlaced params.
+        t.sent_cmds.clear();
+        for handle in [3u8, 2u8] {
+            t.inbound.push_back(HciInbound::Event(vec![
+                EVT_DISCONNECTION_COMPLETE,
+                4,
+                0x00,
+                handle,
+                0x00,
+                0x13,
+            ]));
+        }
+        host.step(&mut t, 0).unwrap();
+
+        assert_eq!(host.scan_mode, ScanMode::FastWake);
+        assert!(host.fast_page_scan_params);
+        assert!(
+            t.sent_cmds
+                .contains(&(OPCODE_WRITE_PAGE_SCAN_TYPE, vec![0x01]))
+        );
+        assert!(
+            t.sent_cmds
+                .contains(&(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, vec![0x80, 0x00, 0x24, 0x00]))
+        );
+        assert_eq!(t.sent_cmds.last(), Some(&(OPCODE_WRITE_SCAN_ENABLE, vec![0x02])));
     }
 }

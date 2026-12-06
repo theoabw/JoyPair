@@ -25,6 +25,10 @@ const MAX_LOG_LINES: usize = 32;
 // Full input reports normally arrive around 60 Hz. Allow short radio gaps
 // while releasing stale controls sooner than the Bluetooth link timeout.
 const INPUT_REPORT_TIMEOUT: Duration = Duration::from_millis(250);
+// If a controller stops sending reports for 2 seconds, its link is wedged
+// (e.g. a 30-second LMP Response Timeout). Proactively disconnect so the
+// Joy-Con can re-page in ~210 ms instead of hanging for 30 seconds.
+const DEAD_LINK_TIMEOUT: Duration = Duration::from_secs(2);
 const RUMBLE_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 fn release_stale_inputs(
@@ -310,6 +314,13 @@ struct ActiveSession {
     pairing_deadline: Option<Instant>,
     live: BTreeMap<BdAddr, ControllerInput>,
     last_reports: HashMap<BdAddr, Instant>,
+    /// Tracks when a controller first went silent after releasing stale input
+    /// so we can proactively disconnect a wedged link at `DEAD_LINK_TIMEOUT`.
+    silent_since: HashMap<BdAddr, Instant>,
+    /// Timestamp of the most recent dead-link disconnect; if two controllers
+    /// go dead within 1.5 s of each other, the adapter baseband itself hung and
+    /// needs an `HCI_Reset` to restore Page Scan.
+    last_dead_link_at: Option<Instant>,
     pending_rumble: BTreeMap<BdAddr, RumbleMotors>,
     rumble_retry_at: Instant,
     reconnect_ms: HashMap<BdAddr, u32>,
@@ -333,27 +344,42 @@ impl ActiveSession {
         }
         // Rumble shares the adapter's ACL output pipe. Keep only the newest
         // motor state for each controller, and prioritize input during stalls.
-        while let Some((&addr, &motors)) = self.pending_rumble.iter().find(|(addr, _)| {
-            self.last_reports
-                .get(addr)
-                .is_some_and(|last_report| last_report.elapsed() < INPUT_REPORT_TIMEOUT)
-        }) {
+        let candidates: Vec<(BdAddr, RumbleMotors)> = self
+            .pending_rumble
+            .iter()
+            .filter(|(addr, _)| {
+                self.last_reports
+                    .get(addr)
+                    .is_some_and(|last_report| last_report.elapsed() < INPUT_REPORT_TIMEOUT)
+            })
+            .map(|(&addr, &motors)| (addr, motors))
+            .collect();
+        for (addr, motors) in candidates {
             tracing::debug!(
                 addr = %addr,
                 large = motors.large,
                 small = motors.small,
                 "Sending Direct HCI rumble"
             );
-            if let Err(err) = self.host.send_rumble(
+            match self.host.send_rumble(
                 self.transport.as_mut(),
                 addr,
                 encode_hd_rumble(motors),
             ) {
-                self.rumble_retry_at = Instant::now() + RUMBLE_RETRY_DELAY;
-                tracing::warn!(addr = %addr, error = %err, "Direct HCI rumble send failed");
-                break;
+                Ok(true) => {
+                    self.pending_rumble.remove(&addr);
+                }
+                Ok(false) => {
+                    // Adapter ACL TX buffer is busy; keep latest rumble queued
+                    // until EVT_NUMBER_OF_COMPLETED_PACKETS frees a slot.
+                    break;
+                }
+                Err(err) => {
+                    self.rumble_retry_at = Instant::now() + RUMBLE_RETRY_DELAY;
+                    tracing::warn!(addr = %addr, error = %err, "Direct HCI rumble send failed");
+                    break;
+                }
             }
-            self.pending_rumble.remove(&addr);
         }
     }
 }
@@ -364,6 +390,7 @@ struct WorkerState {
     virtual_pads: VirtualGamepadSink,
     logs: VecDeque<String>,
     error: Option<String>,
+    dismissed_pad_error: Option<String>,
     notice: Option<String>,
     driver_busy: bool,
     needs_relaunch: bool,
@@ -384,6 +411,7 @@ impl WorkerState {
             virtual_pads: VirtualGamepadSink::new(),
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
             error: None,
+            dismissed_pad_error: None,
             notice: None,
             driver_busy: false,
             needs_relaunch: false,
@@ -453,6 +481,7 @@ impl WorkerState {
     fn start_session(&mut self, adapter_id: Option<String>, pairing_mode: bool) {
         self.stop_session(false);
         self.error = None;
+        self.dismissed_pad_error = None;
         self.notice = None;
         self.refresh_adapters();
 
@@ -499,6 +528,8 @@ impl WorkerState {
             pairing_deadline: None,
             live: BTreeMap::new(),
             last_reports: HashMap::new(),
+            silent_since: HashMap::new(),
+            last_dead_link_at: None,
             pending_rumble: BTreeMap::new(),
             rumble_retry_at: Instant::now(),
             reconnect_ms: HashMap::new(),
@@ -723,6 +754,7 @@ impl WorkerState {
             }
             DirectHciCommand::SetInputSettings(settings) => {
                 self.settings = settings;
+                self.dismissed_pad_error = None;
                 if let Some(session) = self.active.as_mut() {
                     let _ = session
                         .host
@@ -741,6 +773,7 @@ impl WorkerState {
             }
             DirectHciCommand::DismissError => {
                 self.error = None;
+                self.dismissed_pad_error = self.virtual_pads.error();
             }
         }
     }
@@ -1070,6 +1103,7 @@ impl WorkerState {
                     #[cfg(target_os = "linux")]
                     session.hid_connections.remove(&addr);
                     session.last_reports.remove(&addr);
+                    session.silent_since.remove(&addr);
                     session.pending_rumble.remove(&addr);
                     let controller = session.live.remove(&addr);
                     let label = controller.map_or("Controller", |input| input.kind.label());
@@ -1096,6 +1130,7 @@ impl WorkerState {
                     entry.kind = kind;
                     apply_parsed_report(entry, report);
                     session.last_reports.insert(addr, now);
+                    session.silent_since.remove(&addr);
                     pads_dirty = true;
                 }
                 DirectHciEvent::RawHidReport { addr, kind, report } => {
@@ -1103,6 +1138,22 @@ impl WorkerState {
                     pads_dirty = true;
                 }
                 DirectHciEvent::PairingStored { addr, kind } => {
+                    // A Switch controller only stores one host Bluetooth address at a time.
+                    // Remove any now-stale key for this controller from other adapters' stores
+                    // so switching back to an older adapter does not show stale sleeping entries.
+                    if let Some(active_addr) = session.host.local_addr() {
+                        let active_path = super::store::KeyStore::path_for_adapter(active_addr);
+                        if let Ok(paths) = super::store::KeyStore::adapter_store_paths() {
+                            for path in paths {
+                                if path != active_path
+                                    && let Ok(mut other) = super::store::KeyStore::load_from(&path)
+                                {
+                                    let _ = other.remove(addr);
+                                }
+                            }
+                        }
+                    }
+
                     #[cfg(target_os = "linux")]
                     if session.pairing_mode {
                         if session.hid_connections.contains(&addr) {
@@ -1133,10 +1184,68 @@ impl WorkerState {
             now,
             &mut logs_to_push,
         );
+        if released_input {
+            for &addr in session.live.keys() {
+                if !session.last_reports.contains_key(&addr) {
+                    session.silent_since.entry(addr).or_insert(now);
+                }
+            }
+        }
+        let wedged_addrs: Vec<BdAddr> = session
+            .silent_since
+            .iter()
+            .filter(|(_, since)| now.duration_since(**since) >= DEAD_LINK_TIMEOUT)
+            .map(|(&addr, _)| addr)
+            .collect();
+        let mut need_adapter_reset = false;
+        for addr in wedged_addrs {
+            session.silent_since.remove(&addr);
+            if session
+                .last_dead_link_at
+                .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(1500))
+            {
+                need_adapter_reset = true;
+            }
+            session.last_dead_link_at = Some(now);
+            if !need_adapter_reset
+                && session
+                    .host
+                    .disconnect_addr(session.transport.as_mut(), addr)
+                    .unwrap_or(false)
+            {
+                logs_to_push.push(format!(
+                    "Link silent for >{} s on {addr}; disconnecting so it can reconnect cleanly.",
+                    DEAD_LINK_TIMEOUT.as_secs()
+                ));
+            }
+        }
+        if need_adapter_reset {
+            #[cfg(target_os = "linux")]
+            session.hid_connections.clear();
+            session.live.clear();
+            session.last_reports.clear();
+            session.silent_since.clear();
+            session.pending_rumble.clear();
+            session.last_dead_link_at = None;
+            pads_dirty = true;
+            match session.host.start(&mut *session.transport) {
+                Ok(()) => {
+                    logs_to_push.push(
+                        "Multiple links went silent simultaneously; resetting Bluetooth adapter (HCI_Reset) so controllers can reconnect."
+                            .into(),
+                    );
+                }
+                Err(error) => {
+                    logs_to_push.push(format!("Adapter HCI_Reset recovery failed: {error}"));
+                }
+            }
+        }
+        let has_live = !session.live.is_empty();
 
         if let Some(notice) = new_notice {
             self.notice = Some(notice);
         }
+        let pushed_logs = !logs_to_push.is_empty();
         for line in logs_to_push {
             self.push_log(line);
         }
@@ -1155,10 +1264,14 @@ impl WorkerState {
                 );
             }
         }
-        if pads_dirty || released_input || self.settings.dsu_server || self.settings.virtual_gamepad {
+        if pads_dirty
+            || released_input
+            || self.settings.dsu_server
+            || (self.settings.virtual_gamepad && has_live)
+        {
             self.sync_virtual_pads();
         }
-        received_events || released_input || timer_changed
+        received_events || released_input || timer_changed || pads_dirty || pushed_logs
     }
 
     fn build_snapshot(&self) -> DirectHciSnapshot {
@@ -1174,7 +1287,12 @@ impl WorkerState {
         snap.logs = self.logs.iter().cloned().collect();
         snap.error = self.error.clone().or_else(|| {
             if self.active.is_some() && (self.settings.virtual_gamepad || self.settings.dsu_server) {
-                self.virtual_pads.error()
+                let pad_err = self.virtual_pads.error();
+                if pad_err.is_some() && pad_err == self.dismissed_pad_error {
+                    None
+                } else {
+                    pad_err
+                }
             } else {
                 None
             }
@@ -1237,25 +1355,40 @@ fn notify_bluez_of_direct_pairing(
     }
 }
 
+#[cfg(windows)]
+fn boost_worker_thread_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
 fn run_worker(
     shared: Arc<Mutex<DirectHciSnapshot>>,
     command_rx: Receiver<DirectHciCommand>,
     initial_settings: InputSettings,
     #[cfg(target_os = "linux")] bluez: Option<Sender<crate::bluetooth::Command>>,
 ) {
+    #[cfg(windows)]
+    boost_worker_thread_priority();
+
     let mut state = WorkerState::new(initial_settings);
     publish(&shared, state.build_snapshot());
 
     let mut last_publish = Instant::now();
+    let mut snapshot_dirty = false;
     let mut last_idle_adapter_refresh = Instant::now();
     loop {
         if state.active.is_some() {
-            let mut changed = false;
+            let mut immediate_publish = false;
             loop {
                 match command_rx.try_recv() {
                     Ok(cmd) => {
                         dispatch_cmd(&shared, &mut state, cmd);
-                        changed = true;
+                        snapshot_dirty = true;
+                        immediate_publish = true;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -1268,22 +1401,25 @@ fn run_worker(
                 #[cfg(target_os = "linux")]
                 bluez.as_ref(),
             ) {
-                changed = true;
+                snapshot_dirty = true;
             }
-            if !changed
+            if !snapshot_dirty
                 && state
                     .active
                     .as_ref()
                     .is_some_and(|s| s.pairing_deadline.is_some())
                 && last_publish.elapsed() >= Duration::from_millis(500)
             {
-                changed = true;
+                snapshot_dirty = true;
             }
-            if changed
-                && (last_publish.elapsed() >= Duration::from_millis(16) || state.active.is_none())
+            if snapshot_dirty
+                && (immediate_publish
+                    || state.active.is_none()
+                    || last_publish.elapsed() >= Duration::from_millis(50))
             {
                 publish(&shared, state.build_snapshot());
                 last_publish = Instant::now();
+                snapshot_dirty = false;
             }
         } else {
             match command_rx.recv_timeout(Duration::from_millis(250)) {
@@ -1296,9 +1432,7 @@ fn run_worker(
                     if state.try_auto_start() {
                         publish(&shared, state.build_snapshot());
                         last_publish = Instant::now();
-                    } else if cfg!(target_os = "linux")
-                        && last_idle_adapter_refresh.elapsed() >= Duration::from_secs(2)
-                    {
+                    } else if last_idle_adapter_refresh.elapsed() >= Duration::from_secs(2) {
                         last_idle_adapter_refresh = Instant::now();
                         let prev = state.adapters.clone();
                         state.refresh_adapters();

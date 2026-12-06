@@ -47,21 +47,26 @@ const REALTEK_CHIPS: &[RealtekChipHint] = &[
         vid: REALTEK_VID,
         pid: 0xB850,
         default_lmp_subver: 0x8851,
-        fw_patterns: &["rtl8851b_bt_fw", "rtl8851bu_fw"],
+        fw_patterns: &["rtl8851b_bt_fw", "rtl8851bu_fw", "rtl8851b_mp_chip"],
         config_patterns: &["rtl8851b_config", "rtl8851bu_config"],
     },
     RealtekChipHint {
         vid: REALTEK_VID,
         pid: 0xB851,
         default_lmp_subver: 0x8851,
-        fw_patterns: &["rtl8851b_bt_fw", "rtl8851bu_fw"],
+        fw_patterns: &["rtl8851b_bt_fw", "rtl8851bu_fw", "rtl8851b_mp_chip"],
         config_patterns: &["rtl8851b_config", "rtl8851bu_config"],
     },
     RealtekChipHint {
         vid: REALTEK_VID,
         pid: 0x8771,
         default_lmp_subver: 0x8761,
-        fw_patterns: &["rtl8761b_fw", "rtl8761bu_fw"],
+        fw_patterns: &[
+            "rtl8761b_fw",
+            "rtl8761bu_fw",
+            "rtl8761b_mp_chip",
+            "rtl8761bu_mp_chip",
+        ],
         config_patterns: &["rtl8761b_config", "rtl8761bu_config"],
     },
     // ASUS USB-BT500 (Realtek RTL8761B)
@@ -69,7 +74,12 @@ const REALTEK_CHIPS: &[RealtekChipHint] = &[
         vid: 0x0B05,
         pid: 0x190E,
         default_lmp_subver: 0x8761,
-        fw_patterns: &["rtl8761b_fw", "rtl8761bu_fw"],
+        fw_patterns: &[
+            "rtl8761b_fw",
+            "rtl8761bu_fw",
+            "rtl8761b_mp_chip",
+            "rtl8761bu_mp_chip",
+        ],
         config_patterns: &["rtl8761b_config", "rtl8761bu_config"],
     },
     // TP-Link UB500 (Realtek RTL8761B)
@@ -77,28 +87,33 @@ const REALTEK_CHIPS: &[RealtekChipHint] = &[
         vid: 0x2357,
         pid: 0x0604,
         default_lmp_subver: 0x8761,
-        fw_patterns: &["rtl8761b_fw", "rtl8761bu_fw"],
+        fw_patterns: &[
+            "rtl8761b_fw",
+            "rtl8761bu_fw",
+            "rtl8761b_mp_chip",
+            "rtl8761bu_mp_chip",
+        ],
         config_patterns: &["rtl8761b_config", "rtl8761bu_config"],
     },
     RealtekChipHint {
         vid: REALTEK_VID,
         pid: 0xB852,
         default_lmp_subver: 0x8852,
-        fw_patterns: &["rtl8852b_bt_fw", "rtl8852bu_fw"],
+        fw_patterns: &["rtl8852b_bt_fw", "rtl8852bu_fw", "rtl8852b_mp_chip"],
         config_patterns: &["rtl8852b_config", "rtl8852bu_config"],
     },
     RealtekChipHint {
         vid: REALTEK_VID,
         pid: 0xC821,
         default_lmp_subver: 0x8821,
-        fw_patterns: &["rtl8821c_fw", "rtl8821cu_fw"],
+        fw_patterns: &["rtl8821c_fw", "rtl8821cu_fw", "rtl8821c_mp_chip"],
         config_patterns: &["rtl8821c_config", "rtl8821cu_config"],
     },
     RealtekChipHint {
         vid: REALTEK_VID,
         pid: 0xB00C,
         default_lmp_subver: 0x8822,
-        fw_patterns: &["rtl8822c_fw", "rtl8822cu_fw"],
+        fw_patterns: &["rtl8822c_fw", "rtl8822cu_fw", "rtl8822c_mp_chip"],
         config_patterns: &["rtl8822c_config", "rtl8822cu_config"],
     },
 ];
@@ -147,7 +162,7 @@ pub fn ensure_adapter_firmware(
         let fw_patterns = chip.map(|c| c.fw_patterns).unwrap_or(&["rtl"]);
         let cfg_patterns = chip.map(|c| c.config_patterns).unwrap_or(&[]);
 
-        let Some(fw_path) = find_local_firmware(fw_patterns, extra_search_dirs) else {
+        let Some(fw_path) = find_local_firmware_patch(fw_patterns, extra_search_dirs) else {
             return Ok(format!(
                 "Realtek {:04X}:{:04X}: using resident RAM/ROM firmware (lmp_subver=0x{lmp_subver:04X}).",
                 info.vid, info.pid
@@ -387,6 +402,31 @@ fn upload_rtl_patch(transport: &mut dyn HciTransport, payload: &[u8]) -> Result<
 /// Search extra local dirs, `System32\drivers`, and Windows `DriverStore\FileRepository`
 /// for a filename matching any of `patterns` (case-insensitive substring).
 pub fn find_local_firmware(patterns: &[&str], extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    search_firmware_dirs(patterns, extra_dirs, false)
+}
+
+/// Like `find_local_firmware`, but also accepts Realtek Windows OEM `.dll` patch
+/// containers (e.g. `rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dll`) and
+/// verifies the 8-byte `Realtech` / `RTBTCore` header so PE DLLs are never chosen.
+pub fn find_local_firmware_patch(patterns: &[&str], extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    search_firmware_dirs(patterns, extra_dirs, true)
+}
+
+fn has_realtek_patch_magic(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    use std::io::Read;
+    file.read_exact(&mut magic).is_ok()
+        && (&magic == RTBTCORE_MAGIC || &magic == RTBTCORE_V2_MAGIC)
+}
+
+fn search_firmware_dirs(
+    patterns: &[&str],
+    extra_dirs: &[PathBuf],
+    require_patch_magic: bool,
+) -> Option<PathBuf> {
     if patterns.is_empty() {
         return None;
     }
@@ -397,21 +437,31 @@ pub fn find_local_firmware(patterns: &[&str], extra_dirs: &[PathBuf]) -> Option<
         dirs.push(root.join("System32").join("DriverStore").join("FileRepository"));
     }
     for dir in dirs {
-        if let Some(found) = search_dir_for_pattern(&dir, patterns, 2) {
+        if let Some(found) = search_dir_for_pattern(&dir, patterns, 2, require_patch_magic) {
             return Some(found);
         }
     }
     None
 }
 
-fn search_dir_for_pattern(dir: &Path, patterns: &[&str], depth: usize) -> Option<PathBuf> {
+fn search_dir_for_pattern(
+    dir: &Path,
+    patterns: &[&str],
+    depth: usize,
+    require_patch_magic: bool,
+) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_file() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            let valid_ext = name.ends_with(".bin") || name.ends_with(".dat");
-            if valid_ext && patterns.iter().any(|p| name.contains(&p.to_ascii_lowercase())) {
+            let valid_ext = name.ends_with(".bin")
+                || name.ends_with(".dat")
+                || (require_patch_magic && name.ends_with(".dll"));
+            if valid_ext
+                && patterns.iter().any(|p| name.contains(&p.to_ascii_lowercase()))
+                && (!require_patch_magic || has_realtek_patch_magic(&path))
+            {
                 return Some(path);
             }
         } else if depth > 0 && path.is_dir() {
@@ -421,7 +471,8 @@ fn search_dir_for_pattern(dir: &Path, patterns: &[&str], depth: usize) -> Option
                 || dir_name.contains("rtk")
                 || dir_name.contains("bth")
                 || dir_name.contains("bt"))
-                && let Some(found) = search_dir_for_pattern(&path, patterns, depth - 1)
+                && let Some(found) =
+                    search_dir_for_pattern(&path, patterns, depth - 1, require_patch_magic)
             {
                 return Some(found);
             }
@@ -476,5 +527,32 @@ mod tests {
         let fake_dll = b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00";
         assert!(extract_rtbtcore_patch(fake_dll, 0, &[]).is_err());
         assert!(extract_rtbtcore_v2_patch(fake_dll, 0, &[]).is_err());
+    }
+
+    #[test]
+    fn find_local_firmware_patch_accepts_realtek_dll_patch_and_skips_pe_dll() {
+        let dir = std::env::temp_dir().join(format!(
+            "joypair-fw-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pe_dll = dir.join("rtl8761b_mp_chip_fake.dll");
+        fs::write(&pe_dll, b"MZ\x90\x00\x03\x00\x00\x00").unwrap();
+        assert_eq!(
+            search_dir_for_pattern(&dir, &["rtl8761b_mp_chip"], 0, true),
+            None
+        );
+
+        let realtek_dll = dir.join("rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dll");
+        fs::write(&realtek_dll, b"Realtech\x01\x02\x03\x04\x00\x00\x00\x00").unwrap();
+        assert_eq!(
+            search_dir_for_pattern(&dir, &["rtl8761b_mp_chip"], 0, true),
+            Some(realtek_dll)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
