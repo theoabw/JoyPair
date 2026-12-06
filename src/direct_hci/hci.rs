@@ -67,6 +67,7 @@ pub const OPCODE_SET_EVENT_MASK: u16 = 0x0C01;
 pub const OPCODE_RESET: u16 = 0x0C03;
 pub const OPCODE_WRITE_SCAN_ENABLE: u16 = 0x0C1A;
 pub const OPCODE_WRITE_PAGE_SCAN_ACTIVITY: u16 = 0x0C1C;
+pub const OPCODE_WRITE_AUTOMATIC_FLUSH_TIMEOUT: u16 = 0x0C28;
 pub const OPCODE_WRITE_LINK_SUPERVISION_TIMEOUT: u16 = 0x0C37;
 pub const OPCODE_WRITE_PAGE_SCAN_TYPE: u16 = 0x0C47;
 pub const OPCODE_WRITE_SIMPLE_PAIRING_MODE: u16 = 0x0C56;
@@ -987,6 +988,13 @@ impl HciHost {
         lp[0..2].copy_from_slice(&handle.to_le_bytes());
         lp[2..4].copy_from_slice(&0x0000u16.to_le_bytes());
         transport.send_cmd(OPCODE_WRITE_LINK_POLICY_SETTINGS, &lp)?;
+
+        // Bound outbound ACL retries (e.g. rumble) to 100 ms (160 * 0.625 ms)
+        // so a stale packet during a brief RF fade expires instead of wedging TX.
+        let mut flush = [0u8; 4];
+        flush[0..2].copy_from_slice(&handle.to_le_bytes());
+        flush[2..4].copy_from_slice(&0x00A0u16.to_le_bytes());
+        transport.send_cmd(OPCODE_WRITE_AUTOMATIC_FLUSH_TIMEOUT, &flush)?;
 
         if outgoing {
             // Set a 5.0 s (8000 * 0.625 ms) Link Supervision Timeout while the
@@ -1978,15 +1986,19 @@ mod tests {
             Some(&(OPCODE_ACCEPT_CONNECTION_REQUEST, expected_accept))
         );
 
-        // 2. Connection Complete -> Link Policy 0x0000
+        // 2. Connection Complete -> Link Policy 0x0000 + 100 ms Automatic Flush Timeout
         let mut conn_comp = vec![EVT_CONNECTION_COMPLETE, 11, 0x00, 0x01, 0x00];
         conn_comp.extend_from_slice(&jc.to_le_bytes());
         conn_comp.extend_from_slice(&[0x01, 0x00]);
         t.inbound.push_back(HciInbound::Event(conn_comp));
         host.step(&mut t, 0).unwrap();
         assert_eq!(
+            t.sent_cmds[t.sent_cmds.len() - 2],
+            (OPCODE_WRITE_LINK_POLICY_SETTINGS, vec![0x01, 0x00, 0x00, 0x00])
+        );
+        assert_eq!(
             t.sent_cmds.last(),
-            Some(&(OPCODE_WRITE_LINK_POLICY_SETTINGS, vec![0x01, 0x00, 0x00, 0x00]))
+            Some(&(OPCODE_WRITE_AUTOMATIC_FLUSH_TIMEOUT, vec![0x01, 0x00, 0xA0, 0x00]))
         );
 
         // 3. Link Key Request -> Link Key Reply

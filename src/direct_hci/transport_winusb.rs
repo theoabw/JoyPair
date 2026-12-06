@@ -49,7 +49,10 @@ use windows::{
         System::{
             IO::OVERLAPPED,
             Registry::{HKEY, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegQueryValueExW},
-            Threading::{CreateEventW, ResetEvent},
+            Threading::{
+                CreateEventW, GetCurrentThread, ResetEvent, SetThreadPriority,
+                THREAD_PRIORITY_ABOVE_NORMAL,
+            },
         },
     },
     core::{GUID, PCWSTR},
@@ -758,6 +761,9 @@ impl WinUsbHciTransport {
             thread::Builder::new()
                 .name("joypair-hci-acl".into())
                 .spawn(move || {
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    }
                     let usb = usb;
                     let Ok(acl_handle) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) })
                     else {

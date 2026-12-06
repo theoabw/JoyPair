@@ -1315,25 +1315,40 @@ fn notify_bluez_of_direct_pairing(
     }
 }
 
+#[cfg(windows)]
+fn boost_worker_thread_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
 fn run_worker(
     shared: Arc<Mutex<DirectHciSnapshot>>,
     command_rx: Receiver<DirectHciCommand>,
     initial_settings: InputSettings,
     #[cfg(target_os = "linux")] bluez: Option<Sender<crate::bluetooth::Command>>,
 ) {
+    #[cfg(windows)]
+    boost_worker_thread_priority();
+
     let mut state = WorkerState::new(initial_settings);
     publish(&shared, state.build_snapshot());
 
     let mut last_publish = Instant::now();
+    let mut snapshot_dirty = false;
     let mut last_idle_adapter_refresh = Instant::now();
     loop {
         if state.active.is_some() {
-            let mut changed = false;
+            let mut immediate_publish = false;
             loop {
                 match command_rx.try_recv() {
                     Ok(cmd) => {
                         dispatch_cmd(&shared, &mut state, cmd);
-                        changed = true;
+                        snapshot_dirty = true;
+                        immediate_publish = true;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -1346,22 +1361,25 @@ fn run_worker(
                 #[cfg(target_os = "linux")]
                 bluez.as_ref(),
             ) {
-                changed = true;
+                snapshot_dirty = true;
             }
-            if !changed
+            if !snapshot_dirty
                 && state
                     .active
                     .as_ref()
                     .is_some_and(|s| s.pairing_deadline.is_some())
                 && last_publish.elapsed() >= Duration::from_millis(500)
             {
-                changed = true;
+                snapshot_dirty = true;
             }
-            if changed
-                && (last_publish.elapsed() >= Duration::from_millis(16) || state.active.is_none())
+            if snapshot_dirty
+                && (immediate_publish
+                    || state.active.is_none()
+                    || last_publish.elapsed() >= Duration::from_millis(50))
             {
                 publish(&shared, state.build_snapshot());
                 last_publish = Instant::now();
+                snapshot_dirty = false;
             }
         } else {
             match command_rx.recv_timeout(Duration::from_millis(250)) {
