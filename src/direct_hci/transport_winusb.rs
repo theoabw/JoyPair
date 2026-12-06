@@ -926,6 +926,15 @@ impl HciTransport for WinUsbHciTransport {
     }
 
     fn poll_packet(&mut self, timeout_ms: u32) -> Result<Option<HciInbound>, String> {
+        if timeout_ms == 0 {
+            return match self.rx.try_recv() {
+                Ok(pkt) => Ok(Some(pkt)),
+                Err(mpsc::TryRecvError::Empty) => Ok(None),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err("WinUSB HCI reader threads disconnected.".into())
+                }
+            };
+        }
         match self.rx.recv_timeout(Duration::from_millis(timeout_ms as u64)) {
             Ok(pkt) => Ok(Some(pkt)),
             Err(RecvTimeoutError::Timeout) => Ok(None),

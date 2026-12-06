@@ -15,14 +15,13 @@ use crate::config::VirtualGamepadKind;
 
 use super::{
     ControllerInput, ControllerKind, GamepadOutput, GamepadState, InputCommand, InputSettings,
-    InputSnapshot, Link,
+    InputSnapshot, Link, apply_parsed_report, desired_outputs,
     ds4::{
         Ds4Frame, micros_to_ds4_timestamp,
         win::{Ds4Target, X360Target},
     },
     dsu::{DSU_DEFAULT_PORT, DsuServer, DsuSlotState, slot_from_gamepad},
     imu::{GyroCalibrator, ImuReading},
-    mapping,
     protocol::{NEUTRAL_RUMBLE, NINTENDO_VENDOR_ID, parse_standard_report},
     rumble::{RumbleMotors, encode_hd_rumble},
 };
@@ -157,7 +156,7 @@ pub(super) fn run(
                         if let Some(parsed) =
                             parse_standard_report(device.input.kind, &buffer[..length])
                         {
-                            apply_report(&mut device.input, parsed);
+                            apply_parsed_report(&mut device.input, parsed);
                         }
                     }
                     Err(error) => {
@@ -196,27 +195,6 @@ pub(super) fn run(
             last_publish = Instant::now();
         }
         thread::sleep(Duration::from_millis(4));
-    }
-}
-
-pub(crate) fn apply_report(input: &mut ControllerInput, parsed: super::ParsedReport) {
-    input.battery = parsed.battery;
-    input.charging = parsed.charging;
-    input.buttons = parsed.buttons;
-    if matches!(
-        input.kind,
-        ControllerKind::JoyConLeft | ControllerKind::ProController
-    ) {
-        input.left_stick = parsed.left_stick;
-    }
-    if matches!(
-        input.kind,
-        ControllerKind::JoyConRight | ControllerKind::ProController
-    ) {
-        input.right_stick = parsed.right_stick;
-    }
-    if parsed.imu.is_some() {
-        input.imu = parsed.imu;
     }
 }
 
@@ -468,64 +446,57 @@ impl VirtualTarget {
     }
 }
 
-struct DesiredOutput {
-    /// Stable slot key used to keep the ViGEmBus target plugged in across L/R
-    /// wake-ups without hot-unplugging the virtual controller in Steam/games.
-    target_key: String,
-    label: String,
-    seed: String,
-    source_keys: Vec<String>,
-    link: Link,
-    battery: u8,
-    charging: bool,
-    capture: bool,
-    state: GamepadState,
-    imu: Option<ImuReading>,
-}
-
 pub(crate) struct VirtualPads {
     pub(crate) driver_available: bool,
     connect_error: Option<String>,
     targets: HashMap<String, VirtualTarget>,
     labels: HashMap<String, String>,
-    // Buttons and axes, motion present, and touchpad click in the last report.
-    states: HashMap<String, (GamepadState, bool, bool)>,
+    // Buttons/axes, IMU sample arrival time, and touchpad click in the last report.
+    states: HashMap<String, (GamepadState, Option<Instant>, bool)>,
+    ds4_counters: HashMap<String, u8>,
+    ds4_last_ts_us: HashMap<String, u128>,
     calibrators: HashMap<String, GyroCalibrator>,
     last_rumble: HashMap<String, (RumbleMotors, Instant)>,
     rumble_queue: Vec<(String, RumbleMotors)>,
     dsu: DsuServer,
     started_at: Instant,
+    last_probe: Instant,
 }
 
 impl VirtualPads {
     pub(crate) fn new() -> Self {
+        let mut pads = Self {
+            driver_available: false,
+            connect_error: None,
+            targets: HashMap::new(),
+            labels: HashMap::new(),
+            states: HashMap::new(),
+            ds4_counters: HashMap::new(),
+            ds4_last_ts_us: HashMap::new(),
+            calibrators: HashMap::new(),
+            last_rumble: HashMap::new(),
+            rumble_queue: Vec::new(),
+            dsu: DsuServer::new(DSU_DEFAULT_PORT),
+            started_at: Instant::now(),
+            last_probe: Instant::now() - Duration::from_secs(10),
+        };
+        pads.refresh_driver_availability();
+        pads
+    }
+
+    fn refresh_driver_availability(&mut self) {
+        self.last_probe = Instant::now();
         match Client::connect() {
-            Ok(_client) => Self {
-                driver_available: true,
-                connect_error: None,
-                targets: HashMap::new(),
-                labels: HashMap::new(),
-                states: HashMap::new(),
-                calibrators: HashMap::new(),
-                last_rumble: HashMap::new(),
-                rumble_queue: Vec::new(),
-                dsu: DsuServer::new(DSU_DEFAULT_PORT),
-                started_at: Instant::now(),
-            },
-            Err(error) => Self {
-                driver_available: false,
-                connect_error: Some(format!(
+            Ok(_client) => {
+                self.driver_available = true;
+                self.connect_error = None;
+            }
+            Err(error) => {
+                self.driver_available = false;
+                self.connect_error = Some(format!(
                     "ViGEmBus isn't available ({error}). Install the ViGEmBus driver to use virtual gamepads. Pairing, input monitoring, and DSU motion don't need it."
-                )),
-                targets: HashMap::new(),
-                labels: HashMap::new(),
-                states: HashMap::new(),
-                calibrators: HashMap::new(),
-                last_rumble: HashMap::new(),
-                rumble_queue: Vec::new(),
-                dsu: DsuServer::new(DSU_DEFAULT_PORT),
-                started_at: Instant::now(),
-            },
+                ));
+            }
         }
     }
 
@@ -630,11 +601,16 @@ impl VirtualPads {
         }
 
         let now = Instant::now();
+        if !self.driver_available && self.last_probe.elapsed() >= Duration::from_secs(2) {
+            self.refresh_driver_availability();
+        }
         if !enabled {
             if !self.targets.is_empty() {
                 self.targets.clear();
                 self.labels.clear();
                 self.states.clear();
+                self.ds4_counters.clear();
+                self.ds4_last_ts_us.clear();
             }
             self.stop_all_rumble(now);
             return;
@@ -658,10 +634,12 @@ impl VirtualPads {
             .retain(|key, _| self.targets.contains_key(key));
         self.states
             .retain(|key, _| self.targets.contains_key(key));
+        self.ds4_counters
+            .retain(|key, _| self.targets.contains_key(key));
+        self.ds4_last_ts_us
+            .retain(|key, _| self.targets.contains_key(key));
         self.last_rumble
             .retain(|key, _| active_keys.contains(key.as_str()));
-
-        let ds4_timestamp = micros_to_ds4_timestamp(self.started_at.elapsed().as_micros());
 
         for out in desired {
             self.labels.insert(out.target_key.clone(), out.label.clone());
@@ -684,6 +662,7 @@ impl VirtualPads {
                     Ok(target) => {
                         self.targets.insert(out.target_key.clone(), target);
                         self.states.remove(&out.target_key);
+                        self.connect_error = None;
                     }
                     Err(msg) => {
                         self.connect_error = Some(msg);
@@ -697,7 +676,7 @@ impl VirtualPads {
             let rumble = target.poll_rumble();
             match target {
                 VirtualTarget::Xbox360(x360) => {
-                    let state = (out.state, false, false);
+                    let state = (out.state, None, false);
                     if self.states.get(&out.target_key) != Some(&state) {
                         match x360.update(&out.state) {
                             Ok(()) => {
@@ -713,20 +692,37 @@ impl VirtualPads {
                     }
                 }
                 VirtualTarget::DualShock4(ds4) => {
-                    // Always submit DS4 frames when IMU is present so Steam/SDL gets
-                    // smooth continuous gyro updates with a monotonic timestamp.
-                    let state = (out.state, out.imu.is_some(), out.capture);
-                    if out.imu.is_some() || self.states.get(&out.target_key) != Some(&state) {
+                    // Submit whenever buttons/sticks/touchpad change OR a new IMU
+                    // sample arrives, using the sample's arrival timestamp so
+                    // Steam/SDL integrates exact packet deltas without duplicate spam.
+                    let state = (out.state, out.imu_at, out.capture);
+                    if self.states.get(&out.target_key) != Some(&state) {
+                        let ts_instant = out.imu_at.unwrap_or(now);
+                        let raw_ts_us = ts_instant
+                            .saturating_duration_since(self.started_at)
+                            .as_micros();
+                        let last_ts = self
+                            .ds4_last_ts_us
+                            .entry(out.target_key.clone())
+                            .or_insert(0);
+                        let ts_us = raw_ts_us.max(*last_ts);
+                        let counter = self
+                            .ds4_counters
+                            .entry(out.target_key.clone())
+                            .or_insert(0);
                         let frame = Ds4Frame {
                             gamepad: out.state,
                             touchpad_click: out.capture,
                             battery: out.battery,
                             charging: out.charging,
                             imu: out.imu,
-                            timestamp: ds4_timestamp,
+                            timestamp: micros_to_ds4_timestamp(ts_us),
+                            counter: *counter,
                         };
                         match ds4.update_ex(&frame) {
                             Ok(()) => {
+                                *last_ts = ts_us;
+                                *counter = counter.wrapping_add(1) & 0x3F;
                                 self.states.insert(out.target_key.clone(), state);
                             }
                             Err(259 | 31 | 55 | 1167) => {}
@@ -744,105 +740,4 @@ impl VirtualPads {
             }
         }
     }
-}
-
-fn desired_outputs(
-    settings: &InputSettings,
-    controllers: &[ControllerInput],
-    imu_readings: &HashMap<String, ImuReading>,
-) -> Vec<DesiredOutput> {
-    let left = controllers
-        .iter()
-        .find(|input| input.kind == ControllerKind::JoyConLeft);
-    let right = controllers
-        .iter()
-        .find(|input| input.kind == ControllerKind::JoyConRight);
-    let pro = controllers
-        .iter()
-        .find(|input| input.kind == ControllerKind::ProController);
-    let mut outputs = Vec::new();
-
-    if settings.merge_joycons {
-        if left.is_some() || right.is_some() {
-            let state = mapping::map_merged(left, right, settings.swap_ab_xy);
-            let label = match (left, right) {
-                (Some(_), Some(_)) => "Merged Joy-Cons",
-                (Some(_), None) => "Joy-Con (L)",
-                (None, Some(_)) => "Joy-Con (R)",
-                (None, None) => unreachable!(),
-            };
-            // Match BetterJoy: prefer Right Joy-Con IMU when merged, fall back to Left.
-            let primary = right.or(left);
-            let imu = primary.and_then(|c| imu_readings.get(&c.key).copied());
-            let battery = match (left, right) {
-                (Some(l), Some(r)) => l.battery.min(r.battery),
-                (Some(c), None) | (None, Some(c)) => c.battery,
-                (None, None) => 0,
-            };
-            let charging = left.is_some_and(|c| c.charging) || right.is_some_and(|c| c.charging);
-            let capture = left.is_some_and(|c| c.buttons.capture);
-            let link = primary.map(|c| c.link).unwrap_or(Link::Bluetooth);
-            let seed = primary.map(|c| c.key.clone()).unwrap_or_else(|| label.into());
-            let mut source_keys = Vec::new();
-            if let Some(l) = left {
-                source_keys.push(l.key.clone());
-            }
-            if let Some(r) = right {
-                source_keys.push(r.key.clone());
-            }
-            outputs.push(DesiredOutput {
-                target_key: "merged-joycons".to_string(),
-                label: label.to_string(),
-                seed,
-                source_keys,
-                link,
-                battery,
-                charging,
-                capture,
-                state,
-                imu,
-            });
-        }
-        if let Some(pro) = pro {
-            outputs.push(DesiredOutput {
-                target_key: "pro-controller".to_string(),
-                label: "Pro Controller".to_string(),
-                seed: pro.key.clone(),
-                source_keys: vec![pro.key.clone()],
-                link: pro.link,
-                battery: pro.battery,
-                charging: pro.charging,
-                capture: pro.buttons.capture,
-                state: mapping::map_pro(pro, settings.swap_ab_xy),
-                imu: imu_readings.get(&pro.key).copied(),
-            });
-        }
-    } else {
-        for (idx, controller) in controllers.iter().enumerate() {
-            let state = mapping::map_single(controller, settings.swap_ab_xy);
-            let label = if controllers
-                .iter()
-                .filter(|c| c.kind == controller.kind)
-                .count()
-                > 1
-            {
-                format!("{} #{}", controller.kind.label(), idx + 1)
-            } else {
-                controller.kind.label().to_string()
-            };
-            outputs.push(DesiredOutput {
-                target_key: controller.key.clone(),
-                label,
-                seed: controller.key.clone(),
-                source_keys: vec![controller.key.clone()],
-                link: controller.link,
-                battery: controller.battery,
-                charging: controller.charging,
-                capture: controller.buttons.capture,
-                state,
-                imu: imu_readings.get(&controller.key).copied(),
-            });
-        }
-    }
-    outputs
 }

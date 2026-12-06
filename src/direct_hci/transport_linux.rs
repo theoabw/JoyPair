@@ -974,24 +974,26 @@ impl HciTransport for LinuxHciTransport {
     }
 
     fn poll_packet(&mut self, timeout_ms: u32) -> Result<Option<HciInbound>, String> {
-        let mut pfd = libc::pollfd {
-            fd: self.fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms as libc::c_int) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
+        if timeout_ms > 0 {
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms as libc::c_int) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    return Ok(None);
+                }
+                return Err(format!("Linux HCI poll failed: {err}"));
+            }
+            if rc == 0 {
                 return Ok(None);
             }
-            return Err(format!("Linux HCI poll failed: {err}"));
-        }
-        if rc == 0 {
-            return Ok(None);
-        }
-        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-            return Err("Linux HCI adapter disconnected or closed.".into());
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                return Err("Linux HCI adapter disconnected or closed.".into());
+            }
         }
         let mut buf = [0u8; 2048];
         let n = unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut _, buf.len()) };

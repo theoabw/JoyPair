@@ -57,6 +57,8 @@ pub struct Ds4Frame {
     pub imu: Option<ImuReading>,
     /// Monotonic DS4 hardware timestamp (187.5 kHz ticks, 5.33 us per tick).
     pub timestamp: u16,
+    /// Wrapping 6-bit DS4 report counter (`0..=63`, stored in `bSpecial` bits 2..7).
+    pub counter: u8,
 }
 
 fn i16_axis_to_u8(value: i16, invert: bool) -> u8 {
@@ -137,7 +139,7 @@ pub fn encode_ds4_report_ex(frame: &Ds4Frame) -> [u8; DS4_REPORT_EX_SIZE] {
     }
     out[4..6].copy_from_slice(&w_buttons.to_le_bytes());
 
-    let mut special = 0u8;
+    let mut special = (frame.counter & 0x3F) << 2;
     if g.buttons & GUIDE != 0 {
         special |= DS4_SPECIAL_PS;
     }
@@ -686,7 +688,7 @@ pub(crate) mod win {
         let mut overlapped = OVERLAPPED::default();
         overlapped.hEvent = event;
         unsafe {
-            let _ = DeviceIoControl(
+            if DeviceIoControl(
                 device,
                 code,
                 Some((payload as *mut T).cast::<c_void>()),
@@ -695,7 +697,15 @@ pub(crate) mod win {
                 0,
                 Some(&mut transferred),
                 Some(&mut overlapped),
-            );
+            )
+            .is_ok()
+            {
+                return Ok(());
+            }
+            let err = GetLastError();
+            if err != ERROR_IO_PENDING {
+                return Err(err.0);
+            }
             if GetOverlappedResult(device, &overlapped, &mut transferred, true).is_err() {
                 return Err(GetLastError().0);
             }
@@ -813,6 +823,7 @@ mod tests {
                 gyro_dps: [10.0, -20.0, 5.0],
             }),
             timestamp: 0x1234,
+            counter: 5,
         };
         let report = encode_ds4_report_ex(&frame);
         assert_eq!(report[0], 0xFF);
@@ -826,7 +837,7 @@ mod tests {
         assert_ne!(buttons & DS4_L1, 0);
         assert_ne!(buttons & DS4_L2, 0);
         assert_ne!(buttons & DS4_OPTIONS, 0);
-        assert_eq!(report[6], DS4_SPECIAL_TOUCHPAD);
+        assert_eq!(report[6], DS4_SPECIAL_TOUCHPAD | (5 << 2));
         assert_eq!(u16::from_le_bytes(report[9..11].try_into().unwrap()), 0x1234);
         assert_eq!(i16::from_le_bytes(report[12..14].try_into().unwrap()), -160);
         assert_eq!(i16::from_le_bytes(report[14..16].try_into().unwrap()), -320);

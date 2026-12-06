@@ -27,17 +27,23 @@ use super::{
 };
 use crate::{
     bluetooth::Side,
-    input::{ControllerKind, StickCalibration},
+    input::{ControllerKind, ImuCalibration, StickCalibration},
 };
 
 const SPI_READ: u8 = 0x10;
-// Read the adjacent left and right stick records together. User records each
-// start with a two-byte validity marker.
+// Read the adjacent left and right stick records together, plus factory/user
+// 6-axis IMU calibration. User records each start with a two-byte validity marker.
 const FACTORY_STICKS: [u8; 5] = [0x3D, 0x60, 0, 0, 18];
 const USER_STICKS: [u8; 5] = [0x10, 0x80, 0, 0, 22];
+const FACTORY_IMU: [u8; 5] = [0x20, 0x60, 0, 0, 24];
+const USER_IMU: [u8; 5] = [0x26, 0x80, 0, 0, 26];
 
 fn decode_user_stick(side: Side, record: &[u8]) -> Option<StickCalibration> {
     StickCalibration::decode(side, record.strip_prefix(&[0xB2, 0xA1])?)
+}
+
+fn decode_user_imu(record: &[u8]) -> Option<ImuCalibration> {
+    ImuCalibration::decode(record.strip_prefix(&[0xB2, 0xA1])?)
 }
 
 // HCI Command Opcodes
@@ -77,6 +83,7 @@ pub const EVT_AUTHENTICATION_COMPLETE: u8 = 0x06;
 pub const EVT_ENCRYPTION_CHANGE: u8 = 0x08;
 pub const EVT_COMMAND_COMPLETE: u8 = 0x0E;
 pub const EVT_COMMAND_STATUS: u8 = 0x0F;
+pub const EVT_NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
 pub const EVT_LINK_KEY_REQUEST: u8 = 0x17;
 pub const EVT_LINK_KEY_NOTIFICATION: u8 = 0x18;
 pub const EVT_INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
@@ -130,6 +137,12 @@ struct Connection {
     player_led: u8,
     left_calibration: Option<StickCalibration>,
     right_calibration: Option<StickCalibration>,
+    imu_calibration: Option<ImuCalibration>,
+    /// Unacknowledged host-to-controller ACL TX packets on this handle, tracked
+    /// via `EVT_NUMBER_OF_COMPLETED_PACKETS` (0x13) so rumble bursts never
+    /// overflow small adapter USB Bulk OUT FIFOs (e.g. RTL8761B).
+    in_flight_acl: u16,
+    last_acl_tx_at: Option<Instant>,
 }
 
 impl Connection {
@@ -162,6 +175,9 @@ impl Connection {
             player_led,
             left_calibration: None,
             right_calibration: None,
+            imu_calibration: None,
+            in_flight_acl: 0,
+            last_acl_tx_at: None,
         }
     }
 
@@ -188,9 +204,12 @@ impl Connection {
         self.setup_queue
             .push_back((SPI_READ, FACTORY_STICKS.to_vec()));
         self.setup_queue.push_back((SPI_READ, USER_STICKS.to_vec()));
+        self.setup_queue
+            .push_back((SPI_READ, FACTORY_IMU.to_vec()));
+        self.setup_queue.push_back((SPI_READ, USER_IMU.to_vec()));
     }
 
-    fn apply_stick_calibration_reply(&mut self, data: &[u8]) {
+    fn apply_spi_calibration_reply(&mut self, data: &[u8]) {
         if let Some(block) = data
             .strip_prefix(&FACTORY_STICKS)
             .and_then(|block| block.get(..18))
@@ -205,6 +224,16 @@ impl Connection {
                 decode_user_stick(Side::Left, &block[..11]).or(self.left_calibration);
             self.right_calibration =
                 decode_user_stick(Side::Right, &block[11..]).or(self.right_calibration);
+        } else if let Some(block) = data
+            .strip_prefix(&FACTORY_IMU)
+            .and_then(|block| block.get(..24))
+        {
+            self.imu_calibration = ImuCalibration::decode(block).or(self.imu_calibration);
+        } else if let Some(block) = data
+            .strip_prefix(&USER_IMU)
+            .and_then(|block| block.get(..26))
+        {
+            self.imu_calibration = decode_user_imu(block).or(self.imu_calibration);
         }
     }
 }
@@ -438,16 +467,28 @@ impl HciHost {
         Ok(count)
     }
 
-    /// Poll one packet from the transport and advance timed Joy-Con setup steps.
+    /// Wait for the first inbound packet (up to `timeout_ms`), then drain any
+    /// additional already-queued packets without blocking so multi-fragment ACL
+    /// frames and simultaneous dual Joy-Con reports never build up a backlog.
     pub fn step(
         &mut self,
         transport: &mut dyn HciTransport,
         timeout_ms: u32,
     ) -> Result<(), String> {
+        const MAX_PACKETS_PER_STEP: usize = 32;
         if let Some(packet) = transport.poll_packet(timeout_ms)? {
             match packet {
                 HciInbound::Event(evt) => self.handle_event(transport, &evt)?,
                 HciInbound::Acl(acl) => self.handle_acl(transport, &acl)?,
+            }
+            for _ in 1..MAX_PACKETS_PER_STEP {
+                let Some(next) = transport.poll_packet(0)? else {
+                    break;
+                };
+                match next {
+                    HciInbound::Event(evt) => self.handle_event(transport, &evt)?,
+                    HciInbound::Acl(acl) => self.handle_acl(transport, &acl)?,
+                }
             }
         }
         self.flush_setup_queues(transport)?;
@@ -552,6 +593,7 @@ impl HciHost {
             EVT_USER_CONFIRMATION_REQUEST => self.handle_user_confirm_request(transport, params)?,
             EVT_AUTHENTICATION_COMPLETE => self.handle_auth_complete(transport, params)?,
             EVT_ENCRYPTION_CHANGE => self.handle_encryption_change(transport, params)?,
+            EVT_NUMBER_OF_COMPLETED_PACKETS => self.handle_num_completed_packets(params),
             _ => {}
         }
         Ok(())
@@ -990,6 +1032,25 @@ impl HciHost {
         Ok(())
     }
 
+    fn handle_num_completed_packets(&mut self, params: &[u8]) {
+        if params.is_empty() {
+            return;
+        }
+        let count = params[0] as usize;
+        if params.len() < 1 + count * 4 {
+            return;
+        }
+        for i in 0..count {
+            let off = 1 + i * 2;
+            let handle = u16::from_le_bytes([params[off], params[off + 1]]) & 0x0FFF;
+            let num_off = 1 + count * 2 + i * 2;
+            let completed = u16::from_le_bytes([params[num_off], params[num_off + 1]]);
+            if let Some(conn) = self.connections.get_mut(&handle) {
+                conn.in_flight_acl = conn.in_flight_acl.saturating_sub(completed);
+            }
+        }
+    }
+
     fn handle_encryption_change(
         &mut self,
         transport: &mut dyn HciTransport,
@@ -1242,24 +1303,51 @@ impl HciHost {
 
     /// Send a raw 8-byte Joy-Con HD Rumble payload (`OUTPUT 0x10`) over the
     /// open L2CAP HID-Interrupt channel.
+    ///
+    /// Returns `Ok(true)` if sent (or controller not connected), or `Ok(false)`
+    /// if the adapter's ACL TX buffer is currently busy and the caller should
+    /// defer rumble until `EVT_NUMBER_OF_COMPLETED_PACKETS` frees a slot.
     pub fn send_rumble(
         &mut self,
         transport: &mut dyn HciTransport,
         addr: BdAddr,
         rumble: [u8; 8],
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        const MAX_INFLIGHT_RUMBLE_PER_CONN: u16 = 2;
+        const MAX_TOTAL_INFLIGHT_ACL: u16 = 6;
+        const INFLIGHT_STALE_TIMEOUT: Duration = Duration::from_millis(500);
+
+        let now = Instant::now();
+        for conn in self.connections.values_mut() {
+            if conn.in_flight_acl > 0
+                && conn
+                    .last_acl_tx_at
+                    .is_some_and(|at| now.duration_since(at) >= INFLIGHT_STALE_TIMEOUT)
+            {
+                conn.in_flight_acl = 0;
+            }
+        }
+        let total_inflight: u16 = self.connections.values().map(|c| c.in_flight_acl).sum();
         let Some(conn) = self
             .connections
             .values_mut()
             .find(|c| c.addr == addr && c.hid_ready && c.interrupt.remote_cid != 0)
         else {
-            return Ok(());
+            return Ok(true);
         };
+        if conn.in_flight_acl >= MAX_INFLIGHT_RUMBLE_PER_CONN
+            || total_inflight >= MAX_TOTAL_INFLIGHT_ACL
+        {
+            return Ok(false);
+        }
         let pkt_num = conn.packet_num;
         conn.packet_num = (conn.packet_num + 1) & 0x0F;
         let payload = l2cap::build_joycon_rumble(pkt_num, rumble);
         let frame = l2cap::wrap_l2cap(conn.interrupt.remote_cid, &payload);
-        transport.send_acl(conn.handle, 0x00, &frame)
+        transport.send_acl(conn.handle, 0x00, &frame)?;
+        conn.in_flight_acl = conn.in_flight_acl.saturating_add(1);
+        conn.last_acl_tx_at = Some(now);
+        Ok(true)
     }
 
     /// Forward a raw HID Interrupt OUTPUT report (without the `0xA2` Bluetooth
@@ -1421,7 +1509,7 @@ impl HciHost {
                     conn.last_ack_at = Some(Instant::now());
                 }
                 if was_ours && subcmd == SPI_READ && ack == 0x90 {
-                    conn.apply_stick_calibration_reply(&data);
+                    conn.apply_spi_calibration_reply(&data);
                 } else if subcmd == 0x02
                     && let Some(detected) = l2cap::kind_from_device_info_reply(&data)
                 {
@@ -1474,6 +1562,9 @@ impl HciHost {
                     && let Some(calibration) = conn.right_calibration
                 {
                     report.right_stick = calibration.apply(report.right_stick);
+                }
+                if let (Some(imu), Some(calibration)) = (report.imu.as_mut(), conn.imu_calibration) {
+                    imu.calibration = Some(calibration);
                 }
                 self.events.push_back(DirectHciEvent::InputReport {
                     addr: conn_addr,
@@ -1846,5 +1937,136 @@ mod tests {
             .collect();
         assert_eq!(create_cmds.len(), 1);
         assert_eq!(&create_cmds[0].1[0..6], &joycon.to_le_bytes());
+    }
+
+    #[test]
+    fn imu_calibration_attaches_to_input_reports_and_prefers_valid_user_data() {
+        let mut host = HciHost::with_store(KeyStore::in_memory(), false);
+        let addr = BdAddr::parse("02:AA:BB:CC:DD:01").unwrap();
+        let mut conn =
+            Connection::new(1, addr, false, Some(ControllerKind::JoyConRight), None, 1);
+        conn.interrupt.local_cid = 0x41;
+        conn.inflight_subcmd = Some((SPI_READ, FACTORY_IMU.to_vec(), Instant::now(), 1));
+        host.connections.insert(1, conn);
+
+        let build_cal = |gyro_origin: [i16; 3]| -> [u8; 24] {
+            let mut out = [0u8; 24];
+            let put = |buf: &mut [u8], off: usize, vals: [i16; 3]| {
+                for (i, v) in vals.into_iter().enumerate() {
+                    buf[off + i * 2..off + i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+                }
+            };
+            put(&mut out, 0, [0, 0, 0]);
+            put(&mut out, 6, [16384, 16384, 16384]);
+            put(&mut out, 12, gyro_origin);
+            put(
+                &mut out,
+                18,
+                gyro_origin.map(|o| o.saturating_add(13371)),
+            );
+            out
+        };
+
+        let mut factory = vec![0; 15];
+        factory[0] = 0x21;
+        factory[13] = 0x90;
+        factory[14] = SPI_READ;
+        factory.extend_from_slice(&FACTORY_IMU);
+        factory.extend_from_slice(&build_cal([15, -25, 35]));
+        host.handle_l2cap_data(1, 0x41, &factory).unwrap();
+        assert_eq!(
+            host.connections[&1].imu_calibration.unwrap().gyro_origin,
+            [15, -25, 35]
+        );
+
+        host.connections.get_mut(&1).unwrap().inflight_subcmd =
+            Some((SPI_READ, USER_IMU.to_vec(), Instant::now(), 1));
+        let mut user = factory[..15].to_vec();
+        user.extend_from_slice(&USER_IMU);
+        user.extend_from_slice(&[0xB2, 0xA1]);
+        user.extend_from_slice(&build_cal([42, -10, 5]));
+        host.handle_l2cap_data(1, 0x41, &user).unwrap();
+        assert_eq!(
+            host.connections[&1].imu_calibration.unwrap().gyro_origin,
+            [42, -10, 5]
+        );
+
+        let mut input = [0; 49];
+        input[0] = 0x30;
+        input[19..21].copy_from_slice(&42_i16.to_le_bytes());
+        host.handle_l2cap_data(1, 0x41, &input).unwrap();
+        let imu = host
+            .events
+            .iter()
+            .find_map(|event| match event {
+                DirectHciEvent::InputReport { report, .. } => report.imu,
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(imu.calibration.unwrap().gyro_origin, [42, -10, 5]);
+    }
+
+    #[test]
+    fn step_drains_multiple_queued_packets_in_one_call() {
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(KeyStore::in_memory(), false);
+        host.init_phase = InitPhase::Ready;
+
+        let addr = BdAddr::parse("02:AA:BB:CC:DD:02").unwrap();
+        let mut conn =
+            Connection::new(1, addr, false, Some(ControllerKind::JoyConLeft), None, 1);
+        conn.interrupt.local_cid = 0x41;
+        host.connections.insert(1, conn);
+
+        let mut raw = [0u8; 50];
+        raw[0] = 0xA1;
+        raw[1] = 0x30;
+        for _ in 0..3 {
+            t.push_acl_l2cap(1, l2cap::wrap_l2cap(0x41, &raw));
+        }
+
+        host.step(&mut t, 0).unwrap();
+        assert!(t.inbound.is_empty());
+        let reports = host
+            .drain_events()
+            .filter(|e| matches!(e, DirectHciEvent::InputReport { .. }))
+            .count();
+        assert_eq!(reports, 3);
+    }
+
+    #[test]
+    fn rumble_respects_acl_flow_control_until_completed_packets_event() {
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(KeyStore::in_memory(), false);
+        host.init_phase = InitPhase::Ready;
+
+        let addr = BdAddr::parse("02:AA:BB:CC:DD:03").unwrap();
+        let mut conn =
+            Connection::new(1, addr, false, Some(ControllerKind::JoyConRight), None, 1);
+        conn.hid_ready = true;
+        conn.interrupt.remote_cid = 0x45;
+        host.connections.insert(1, conn);
+
+        let rumble = [0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40];
+        assert!(host.send_rumble(&mut t, addr, rumble).unwrap());
+        assert!(host.send_rumble(&mut t, addr, rumble).unwrap());
+        // Third consecutive rumble without completion is deferred instead of overflowing ACL TX.
+        assert!(!host.send_rumble(&mut t, addr, rumble).unwrap());
+        assert_eq!(t.sent_acls.len(), 2);
+
+        // Controller reports 2 completed ACL packets on handle 1.
+        t.inbound.push_back(HciInbound::Event(vec![
+            EVT_NUMBER_OF_COMPLETED_PACKETS,
+            5,
+            1, // num_handles
+            0x01,
+            0x00, // handle 1
+            0x02,
+            0x00, // 2 completed packets
+        ]));
+        host.step(&mut t, 0).unwrap();
+
+        assert!(host.send_rumble(&mut t, addr, rumble).unwrap());
+        assert_eq!(t.sent_acls.len(), 3);
     }
 }

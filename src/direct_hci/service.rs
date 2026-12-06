@@ -333,27 +333,42 @@ impl ActiveSession {
         }
         // Rumble shares the adapter's ACL output pipe. Keep only the newest
         // motor state for each controller, and prioritize input during stalls.
-        while let Some((&addr, &motors)) = self.pending_rumble.iter().find(|(addr, _)| {
-            self.last_reports
-                .get(addr)
-                .is_some_and(|last_report| last_report.elapsed() < INPUT_REPORT_TIMEOUT)
-        }) {
+        let candidates: Vec<(BdAddr, RumbleMotors)> = self
+            .pending_rumble
+            .iter()
+            .filter(|(addr, _)| {
+                self.last_reports
+                    .get(addr)
+                    .is_some_and(|last_report| last_report.elapsed() < INPUT_REPORT_TIMEOUT)
+            })
+            .map(|(&addr, &motors)| (addr, motors))
+            .collect();
+        for (addr, motors) in candidates {
             tracing::debug!(
                 addr = %addr,
                 large = motors.large,
                 small = motors.small,
                 "Sending Direct HCI rumble"
             );
-            if let Err(err) = self.host.send_rumble(
+            match self.host.send_rumble(
                 self.transport.as_mut(),
                 addr,
                 encode_hd_rumble(motors),
             ) {
-                self.rumble_retry_at = Instant::now() + RUMBLE_RETRY_DELAY;
-                tracing::warn!(addr = %addr, error = %err, "Direct HCI rumble send failed");
-                break;
+                Ok(true) => {
+                    self.pending_rumble.remove(&addr);
+                }
+                Ok(false) => {
+                    // Adapter ACL TX buffer is busy; keep latest rumble queued
+                    // until EVT_NUMBER_OF_COMPLETED_PACKETS frees a slot.
+                    break;
+                }
+                Err(err) => {
+                    self.rumble_retry_at = Instant::now() + RUMBLE_RETRY_DELAY;
+                    tracing::warn!(addr = %addr, error = %err, "Direct HCI rumble send failed");
+                    break;
+                }
             }
-            self.pending_rumble.remove(&addr);
         }
     }
 }
@@ -1133,6 +1148,7 @@ impl WorkerState {
             now,
             &mut logs_to_push,
         );
+        let has_live = !session.live.is_empty();
 
         if let Some(notice) = new_notice {
             self.notice = Some(notice);
@@ -1155,7 +1171,11 @@ impl WorkerState {
                 );
             }
         }
-        if pads_dirty || released_input || self.settings.dsu_server || self.settings.virtual_gamepad {
+        if pads_dirty
+            || released_input
+            || self.settings.dsu_server
+            || (self.settings.virtual_gamepad && has_live)
+        {
             self.sync_virtual_pads();
         }
         received_events || released_input || timer_changed
@@ -1296,9 +1316,7 @@ fn run_worker(
                     if state.try_auto_start() {
                         publish(&shared, state.build_snapshot());
                         last_publish = Instant::now();
-                    } else if cfg!(target_os = "linux")
-                        && last_idle_adapter_refresh.elapsed() >= Duration::from_secs(2)
-                    {
+                    } else if last_idle_adapter_refresh.elapsed() >= Duration::from_secs(2) {
                         last_idle_adapter_refresh = Instant::now();
                         let prev = state.adapters.clone();
                         state.refresh_adapters();
