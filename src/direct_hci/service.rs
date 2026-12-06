@@ -1123,6 +1123,22 @@ impl WorkerState {
                     pads_dirty = true;
                 }
                 DirectHciEvent::PairingStored { addr, kind } => {
+                    // A Switch controller only stores one host Bluetooth address at a time.
+                    // Remove any now-stale key for this controller from other adapters' stores
+                    // so switching back to an older adapter does not show stale sleeping entries.
+                    if let Some(active_addr) = session.host.local_addr() {
+                        let active_path = super::store::KeyStore::path_for_adapter(active_addr);
+                        if let Ok(paths) = super::store::KeyStore::adapter_store_paths() {
+                            for path in paths {
+                                if path != active_path
+                                    && let Ok(mut other) = super::store::KeyStore::load_from(&path)
+                                {
+                                    let _ = other.remove(addr);
+                                }
+                            }
+                        }
+                    }
+
                     #[cfg(target_os = "linux")]
                     if session.pairing_mode {
                         if session.hid_connections.contains(&addr) {
