@@ -67,6 +67,7 @@ pub const OPCODE_SET_EVENT_MASK: u16 = 0x0C01;
 pub const OPCODE_RESET: u16 = 0x0C03;
 pub const OPCODE_WRITE_SCAN_ENABLE: u16 = 0x0C1A;
 pub const OPCODE_WRITE_PAGE_SCAN_ACTIVITY: u16 = 0x0C1C;
+pub const OPCODE_WRITE_LINK_SUPERVISION_TIMEOUT: u16 = 0x0C37;
 pub const OPCODE_WRITE_PAGE_SCAN_TYPE: u16 = 0x0C47;
 pub const OPCODE_WRITE_SIMPLE_PAIRING_MODE: u16 = 0x0C56;
 
@@ -831,6 +832,11 @@ impl HciHost {
             return Ok(());
         }
 
+        // Evict any zombie handle for the same controller address if the
+        // controller reconnected before EVT_DISCONNECTION_COMPLETE arrived,
+        // so player LEDs and connection state stay accurate.
+        self.connections.retain(|h, c| *h == handle || c.addr != addr);
+
         let known_kind = self.store.get(addr).and_then(|s| s.kind);
         let player_led = self.compute_player_led(
             handle,
@@ -846,6 +852,13 @@ impl HciHost {
         transport.send_cmd(OPCODE_WRITE_LINK_POLICY_SETTINGS, &lp)?;
 
         if outgoing {
+            // Set a 5.0 s (8000 * 0.625 ms) Link Supervision Timeout while the
+            // host is master so a dropped link emits Disconnection Complete
+            // cleanly instead of lingering as a zombie handle.
+            let mut lst = [0u8; 4];
+            lst[0..2].copy_from_slice(&handle.to_le_bytes());
+            lst[2..4].copy_from_slice(&0x1F40u16.to_le_bytes());
+            transport.send_cmd(OPCODE_WRITE_LINK_SUPERVISION_TIMEOUT, &lst)?;
             // Trigger SSP Just Works authentication & link key generation.
             transport.send_cmd(OPCODE_AUTHENTICATION_REQUESTED, &handle.to_le_bytes())?;
         }
