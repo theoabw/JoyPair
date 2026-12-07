@@ -468,6 +468,34 @@ Inspecting `C:\Windows\System32\drivers\bthport.sys` (x86-64) confirmed that **b
 
 Testing `RoleChangeEnabled = DWORD 0` likewise had no effect on `0x0409`. Neither registry values nor rebooting can make stock `bthport.sys` accept incoming connections with `Role = 0x01`. All test registry entries were restored to their original values immediately after the test.
 
+## 2026-12-07 follow-up: Dual-Joy-Con stability, Linux `btmon` comparison, and Master/Sniff experiments
+
+Extended dual-Joy-Con play sessions on Windows 11 (both ASUS USB-BT500 `0B05:190E` and integrated Realtek RTL8851BE `0BDA:B850`) showed that while single-piconet outgoing pairings ran cleanly for nearly an hour without hiccups, incoming normal-button wakes (where JoyPair accepts both Joy-Cons as Slave, `role = 0x01`, forming a 2-piconet scatternet) occasionally hit brief silence gaps or link drops roughly every 30-37 minutes as the two unsynchronized Joy-Con Master clocks drifted into phase overlap.
+
+### Linux BlueZ `btmon` reference capture (`0BDA:4853`, BlueZ 5.88, kernel 7.3.6)
+
+To compare directly against a rock-solid dual-Joy-Con stack, we captured a live `btmon` HCI trace on Linux while pairing and waking both Joy-Con (L) and Joy-Con (R) simultaneously under BlueZ 5.88 + `hid-nintendo`:
+
+1. **Single Master piconet:** BlueZ sets `Write Default Link Policy = 0x000F` (Role Switch, Hold, Sniff, and Park enabled), never overrides Link Policy per handle, and accepts incoming wakes with `Accept Connection Request (role = 0x00)` (Central/Master). Even when the second Joy-Con's initial pre-connect role switch failed with `status = 0x35`, leaving Role Switch enabled allowed it to complete an autonomous `Role Change -> Central` 185 ms later before authentication and L2CAP began. BlueZ never sent `HCI_Switch_Role (0x080B)`.
+2. **Native 15.00 ms Sniff Mode (`0x0018`):** Once HID opened, each Joy-Con placed its ACL link into Sniff Mode (`mode = 0x02`) with a 15.000 ms interval (`0x0018`, 24 slots, 66.67 Hz). Both links stayed continuously in synchronized 15.00 ms Sniff slots while streaming `INPUT 0x30` at 66.5-66.7 Hz (median 15.00 ms, p95 16.0-17.0 ms, zero periodic keepalives, zero `HCI_QoS_Setup` / Flush Timeout / Packet Type overrides). The kernel only sent `Exit Sniff Mode (0x0804)` transiently before host ACL TX.
+3. **Handshake details:** BlueZ sent `Write Secure Connections Host Support (0x0C7A = 0x01)`, queried `Read Remote Supported Features (0x041B)` + `L2CAP Information Request (0x0002)` after `Connection Complete`, queried `Read Encryption Key Size (0x1408)` after `Encryption Change`, and sent empty options in `L2CAP Configure Request`. On incoming wakes, the Joy-Con opened `HID-Control`, received `Encryption Key Refresh Complete (0x30)` ~95 ms later, and then opened `HID-Interrupt`.
+
+### Windows RTL8851BE (`0BDA:B850`) experiments and findings
+
+We systematically tested whether the BlueZ Master/Sniff recipe or alternative baseband controls could be replicated on Windows RTL8851BE (`0BDA:B850`) over WinUSB:
+
+| Experiment on Windows RTL8851BE (`0BDA:B850`) | Observed result | Verdict |
+| --- | --- | --- |
+| Post-setup `HCI_Switch_Role (0x080B, Master)` after `0x03 0x30` streaming starts | Role Change succeeds (`status=0x00`), then Joy-Con ACL input freezes ~300 ms later. | Rejected. |
+| Pre-streaming `HCI_Switch_Role (0x080B, Master)` after `HID-Interrupt` opens (encryption active) | Role Change succeeds (`status=0x00`), then all `OUTPUT 0x01` setup subcommands time out on both Joy-Cons. | Rejected. |
+| Serialized `Set_Connection_Encryption(0)` -> `HCI_Switch_Role (Master)` -> `Set_Connection_Encryption(1)` | Avoids the encrypted-switch cipher desync on ~40% of wakes, but ~60% of Master switches still silently wedge into `reason 0x08` (Connection Timeout), and Realtek returns `status=0x27` (QoS Unacceptable Parameter) to `HCI_QoS_Setup` for both Guaranteed (`type=2`) and Best Effort (`type=1`, `10000 us`), leaving Slave #2 on lazy ~270-360 ms active polling. | Rejected. |
+| Single-slot ACL packet restriction (`HCI_Change_Connection_Packet_Type`, `0x3318`: DM1/DH1/2-DH1/3-DH1) | Both Joy-Con (R) and Joy-Con (L) went silent within 2-3 minutes (significantly worse than default `0xCC18`). | Rejected. |
+| BlueZ sequence (`Write Default Link Policy = 0x000F`, `Accept Connection Request role = 0x00`, `0x0C7A`, `0x041B`, `L2CAP Info Req 0x0002`, empty `L2CAP Conf Req`) | RTL8851BE still stalls before `HID-Interrupt` on every `role = 0x00` attempt (8/8 stalls), only waking when `status=0x35` falls back to Slave. | Rejected on RTL8851BE. |
+| `Accept Connection Request role = 0x01` (Slave) + `Link Policy = 0x0004` (Sniff enabled, Role Switch disabled) + `Exit Sniff Mode (0x0804)` on TX | Both Joy-Cons enter `15.00 ms` (`0x0018`) Sniff Mode cleanly, but when the host is Slave, entering Sniff Mode halts incoming reports ~245 ms later until `Exit Sniff Mode` is sent. | Rejected. Confirms Rule #2 (`0x0000` when Slave). |
+| `role = 0x01` + `Link Policy = 0x0000` + Dynamic Page Scan (`0x00` while playing) + 500 ms `0x03 0x30` silent-link nudge + 1.5 s dead-link recovery + automatic `HCI_Reset` on simultaneous dual hang | 100% consistent ~250-310 ms wakes; `0x03 0x30` nudge recovered stalled Joy-Con (R) report streams three times in a 2-hour session (`586-796 ms` silence) without disconnecting; wedged links disconnect at 1.5 s instead of hanging for 30 s. | Shipped in `v0.6.2` / `v0.6.3`. |
+
+These experiments confirm that `15.00 ms` Sniff Mode only streams continuously when the host is Master (`role = 0x00`), and that RTL8851BE's incoming `role = 0x00` `HID-Interrupt` stall is a chip/firmware difference compared to Realtek `0BDA:4853` under Linux BlueZ. On Windows Direct HCI, remaining Slave (`role = 0x01`) with `Link Policy = 0x0000`, pausing Page Scan while playing, nudging silent links at 500 ms with `0x03 0x30`, and disconnecting wedged links at 1.5 s provides the most reliable experience.
+
 ## Limits and next steps
 
 The 2026-12-03 findings close the protocol diagnosis on the reference Realtek RTL8851BE (`0BDA:B850`):
