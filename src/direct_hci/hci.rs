@@ -539,6 +539,29 @@ impl HciHost {
         Ok(())
     }
 
+    /// Send a lightweight `0x03 0x30` (Standard Full 60 Hz report mode) nudge
+    /// to a connected controller that has gone briefly silent, in case it
+    /// dropped out of continuous reporting without losing the ACL link.
+    pub fn nudge_input_mode(
+        &mut self,
+        transport: &mut dyn HciTransport,
+        addr: BdAddr,
+    ) -> Result<bool, String> {
+        let Some(conn) = self
+            .connections
+            .values_mut()
+            .find(|c| c.addr == addr && c.hid_ready && c.interrupt.remote_cid != 0)
+        else {
+            return Ok(false);
+        };
+        let pkt_num = conn.packet_num;
+        conn.packet_num = (conn.packet_num + 1) & 0x0F;
+        let payload = l2cap::build_joycon_subcommand(pkt_num, 0x03, &[0x30]);
+        let frame = l2cap::wrap_l2cap(conn.interrupt.remote_cid, &payload);
+        transport.send_acl(conn.handle, 0x00, &frame)?;
+        Ok(true)
+    }
+
     /// Proactively disconnect a controller whose link has gone completely silent
     /// (e.g. wedged in a 30-second LMP timeout) so it can re-page immediately.
     pub fn disconnect_addr(
@@ -1736,6 +1759,8 @@ impl HciHost {
                         conn.kind.label(),
                         conn.addr
                     )));
+                    self.events
+                        .push_back(DirectHciEvent::SetupComplete { addr: conn.addr });
                 }
             }
             Some(JoyConHidPacket::StandardInput(mut report)) => {
@@ -2378,5 +2403,26 @@ mod tests {
                 .contains(&(OPCODE_WRITE_PAGE_SCAN_ACTIVITY, vec![0x80, 0x00, 0x24, 0x00]))
         );
         assert_eq!(t.sent_cmds.last(), Some(&(OPCODE_WRITE_SCAN_ENABLE, vec![0x02])));
+    }
+
+    #[test]
+    fn nudge_input_mode_sends_standard_report_mode_subcommand() {
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(KeyStore::in_memory(), false);
+        let addr = BdAddr::parse("02:AA:BB:CC:DD:19").unwrap();
+        let mut conn = Connection::new(2, addr, false, Some(ControllerKind::JoyConRight), None, 1);
+        conn.hid_ready = true;
+        conn.interrupt.remote_cid = 0x45;
+        host.connections.insert(2, conn);
+
+        assert!(host.nudge_input_mode(&mut t, addr).unwrap());
+        assert_eq!(t.sent_acls.len(), 1);
+        let (handle, _pb, frame) = &t.sent_acls[0];
+        assert_eq!(*handle, 2);
+        // L2CAP header (4 bytes) + 0xA2 + 0x01 + pkt_num + 8B neutral rumble + subcmd 0x03 + arg 0x30
+        assert_eq!(frame[4], 0xA2);
+        assert_eq!(frame[5], 0x01);
+        assert_eq!(frame[15], 0x03);
+        assert_eq!(frame[16], 0x30);
     }
 }
