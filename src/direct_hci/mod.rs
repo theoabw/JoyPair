@@ -162,6 +162,9 @@ pub enum DirectHciEvent {
         addr: BdAddr,
         kind: ControllerKind,
     },
+    SetupComplete {
+        addr: BdAddr,
+    },
     ControllerDisconnected {
         addr: BdAddr,
         reason: u8,

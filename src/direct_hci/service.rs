@@ -3,7 +3,7 @@
 //! live Joy-Con input, and ViGEmBus virtual gamepad output without blocking the UI.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, Sender},
@@ -25,10 +25,19 @@ const MAX_LOG_LINES: usize = 32;
 // Full input reports normally arrive around 60 Hz. Allow short radio gaps
 // while releasing stale controls sooner than the Bluetooth link timeout.
 const INPUT_REPORT_TIMEOUT: Duration = Duration::from_millis(250);
-// If a controller stops sending reports for 2 seconds, its link is wedged
-// (e.g. a 30-second LMP Response Timeout). Proactively disconnect so the
-// Joy-Con can re-page in ~210 ms instead of hanging for 30 seconds.
-const DEAD_LINK_TIMEOUT: Duration = Duration::from_secs(2);
+// After 250 ms more of silence (500 ms total without a report), send a single
+// `0x03 0x30` nudge in case the controller paused continuous reporting.
+const SILENT_NUDGE_DELAY: Duration = Duration::from_millis(250);
+// If a controller stays silent for 1.5 s past stale-input release (~1.75 s
+// total), its link is wedged. Proactively disconnect so the Joy-Con can
+// re-page immediately instead of hanging for Bluetooth's 30 s LMP timeout.
+const DEAD_LINK_TIMEOUT: Duration = Duration::from_millis(1500);
+// Crisp Nintendo Switch-style tactile tick (320 Hz LRA pulse) on connect/reconnect.
+const CONNECT_TICK_RUMBLE: RumbleMotors = RumbleMotors {
+    large: 0,
+    small: 120,
+};
+const CONNECT_TICK_DURATION: Duration = Duration::from_millis(75);
 const RUMBLE_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 fn release_stale_inputs(
@@ -315,8 +324,12 @@ struct ActiveSession {
     live: BTreeMap<BdAddr, ControllerInput>,
     last_reports: HashMap<BdAddr, Instant>,
     /// Tracks when a controller first went silent after releasing stale input
-    /// so we can proactively disconnect a wedged link at `DEAD_LINK_TIMEOUT`.
+    /// so we can nudge at `SILENT_NUDGE_DELAY` and disconnect at `DEAD_LINK_TIMEOUT`.
     silent_since: HashMap<BdAddr, Instant>,
+    /// Controllers already sent a `0x03 0x30` nudge during the current silence window.
+    nudged_silent: HashSet<BdAddr>,
+    /// Deadlines to turn off the brief Switch-style connect/reconnect haptic tick.
+    connect_tick_off_at: HashMap<BdAddr, Instant>,
     /// Timestamp of the most recent dead-link disconnect; if two controllers
     /// go dead within 1.5 s of each other, the adapter baseband itself hung and
     /// needs an `HCI_Reset` to restore Page Scan.
@@ -529,6 +542,8 @@ impl WorkerState {
             live: BTreeMap::new(),
             last_reports: HashMap::new(),
             silent_since: HashMap::new(),
+            nudged_silent: HashSet::new(),
+            connect_tick_off_at: HashMap::new(),
             last_dead_link_at: None,
             pending_rumble: BTreeMap::new(),
             rumble_retry_at: Instant::now(),
@@ -1099,11 +1114,21 @@ impl WorkerState {
                         pads_dirty = true;
                     }
                 }
+                DirectHciEvent::SetupComplete { addr } => {
+                    // Fire a brief Switch-style tactile tick so the player feels
+                    // the exact moment a controller finishes waking/reconnecting.
+                    session.pending_rumble.insert(addr, CONNECT_TICK_RUMBLE);
+                    session
+                        .connect_tick_off_at
+                        .insert(addr, now + CONNECT_TICK_DURATION);
+                }
                 DirectHciEvent::ControllerDisconnected { addr, reason } => {
                     #[cfg(target_os = "linux")]
                     session.hid_connections.remove(&addr);
                     session.last_reports.remove(&addr);
                     session.silent_since.remove(&addr);
+                    session.nudged_silent.remove(&addr);
+                    session.connect_tick_off_at.remove(&addr);
                     session.pending_rumble.remove(&addr);
                     let controller = session.live.remove(&addr);
                     let label = controller.map_or("Controller", |input| input.kind.label());
@@ -1130,7 +1155,16 @@ impl WorkerState {
                     entry.kind = kind;
                     apply_parsed_report(entry, report);
                     session.last_reports.insert(addr, now);
-                    session.silent_since.remove(&addr);
+                    if let Some(since) = session.silent_since.remove(&addr) {
+                        let nudged = session.nudged_silent.remove(&addr);
+                        let gap_ms = now.duration_since(since).as_millis()
+                            + INPUT_REPORT_TIMEOUT.as_millis();
+                        logs_to_push.push(format!(
+                            "{} ({addr}) resumed after {gap_ms} ms silence{}.",
+                            kind.label(),
+                            if nudged { " (after 0x03 0x30 nudge)" } else { "" }
+                        ));
+                    }
                     pads_dirty = true;
                 }
                 DirectHciEvent::RawHidReport { addr, kind, report } => {
@@ -1178,6 +1212,21 @@ impl WorkerState {
             }
         }
 
+        // Stop any finished Switch-style connect/reconnect haptic ticks.
+        let finished_ticks: Vec<BdAddr> = session
+            .connect_tick_off_at
+            .iter()
+            .filter(|(_, off_at)| now >= **off_at)
+            .map(|(&addr, _)| addr)
+            .collect();
+        for addr in finished_ticks {
+            session.connect_tick_off_at.remove(&addr);
+            session.pending_rumble.entry(addr).or_insert(RumbleMotors::OFF);
+        }
+        if !session.pending_rumble.is_empty() {
+            session.sync_rumble(Vec::new());
+        }
+
         let released_input = release_stale_inputs(
             &mut session.last_reports,
             &mut session.live,
@@ -1191,6 +1240,23 @@ impl WorkerState {
                 }
             }
         }
+        // At 500 ms total silence, send a single `0x03 0x30` nudge in case the
+        // controller paused continuous reports without losing the ACL link.
+        let nudge_addrs: Vec<BdAddr> = session
+            .silent_since
+            .iter()
+            .filter(|(addr, since)| {
+                !session.nudged_silent.contains(addr)
+                    && now.duration_since(**since) >= SILENT_NUDGE_DELAY
+            })
+            .map(|(&addr, _)| addr)
+            .collect();
+        for addr in nudge_addrs {
+            session.nudged_silent.insert(addr);
+            let _ = session
+                .host
+                .nudge_input_mode(session.transport.as_mut(), addr);
+        }
         let wedged_addrs: Vec<BdAddr> = session
             .silent_since
             .iter()
@@ -1200,6 +1266,7 @@ impl WorkerState {
         let mut need_adapter_reset = false;
         for addr in wedged_addrs {
             session.silent_since.remove(&addr);
+            session.nudged_silent.remove(&addr);
             if session
                 .last_dead_link_at
                 .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(1500))
@@ -1214,8 +1281,8 @@ impl WorkerState {
                     .unwrap_or(false)
             {
                 logs_to_push.push(format!(
-                    "Link silent for >{} s on {addr}; disconnecting so it can reconnect cleanly.",
-                    DEAD_LINK_TIMEOUT.as_secs()
+                    "Link silent for >{:.1} s on {addr}; disconnecting so it can reconnect cleanly.",
+                    DEAD_LINK_TIMEOUT.as_secs_f32()
                 ));
             }
         }
@@ -1225,6 +1292,8 @@ impl WorkerState {
             session.live.clear();
             session.last_reports.clear();
             session.silent_since.clear();
+            session.nudged_silent.clear();
+            session.connect_tick_off_at.clear();
             session.pending_rumble.clear();
             session.last_dead_link_at = None;
             pads_dirty = true;

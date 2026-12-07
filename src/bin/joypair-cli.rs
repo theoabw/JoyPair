@@ -461,6 +461,7 @@ fn run_direct(options: Options) -> Result<(), String> {
                                 entry.kind = kind;
                             }
                         }
+                        DirectHciEvent::SetupComplete { .. } => {}
                         DirectHciEvent::ControllerDisconnected { addr, reason } => {
                             println!("Disconnected: {addr} (reason=0x{reason:02X}).");
                             controllers.remove(&addr);
