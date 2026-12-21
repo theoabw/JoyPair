@@ -90,7 +90,7 @@ On Windows, when a Bluetooth USB adapter is bound to `WinUSB.sys` across a full 
 
 1. `firmware.rs` runs `HCI_Read_Local_Version_Information` first. If RAM firmware is already active (non-ROM LMP subversion), it skips uploading.
 2. ROM-complete dongles (such as CSR8510) need no upload and pass straight through.
-3. For Realtek adapters (`VID 0x0BDA`, plus rebranded Realtek dongles like ASUS USB-BT500 `0B05:190E` and TP-Link UB500 `2357:0604`), `firmware.rs` scans the user's own installed Windows `%SystemRoot%\System32\DriverStore\FileRepository` (and `System32\drivers`) for matching `.bin`/`.dat` files and Realtek OEM `.dll` patch containers (such as `rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dll`). It verifies the 8-byte Realtek v1 (`"Realtech"`) or v2 (`"RTBTCore"`, used by RTL8851B/RTL8852B) container magic before accepting any patch file and uploads the extracted patch via HCI vendor command `0xFC20`. Unrecognized files (such as Windows PE `.dll`s starting with `MZ`) are rejected and never uploaded.
+3. For Realtek adapters (`VID 0x0BDA`, plus rebranded Realtek dongles like ASUS USB-BT500 `0B05:190E` and TP-Link UB500 `2357:0604`, Insignia NS-PA3BT5A2B22 `6655:8771`), `firmware.rs` scans the user's own installed Windows `%SystemRoot%\System32\DriverStore\FileRepository` (and `System32\drivers`) for matching `.bin`/`.dat` files and Realtek OEM `.dll` patch containers (such as `rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dll`). It verifies the 8-byte Realtek v1 (`"Realtech"`) or v2 (`"RTBTCore"`, used by RTL8851B/RTL8852B) container magic before accepting any patch file and uploads the extracted patch via HCI vendor command `0xFC20`. Unrecognized files (such as Windows PE `.dll`s starting with `MZ`) are rejected and never uploaded.
 
 ## 6. Hardware safety and compatibility
 
@@ -105,7 +105,7 @@ Binding an adapter to `WinUSB.sys` on Windows (or claiming `HCI_CHANNEL_USER` on
 | Built-in Realtek RTL8851BE (`0BDA:B850`), Windows | Verified (~1.5 s dual pair, fast wakes) | Verified (`RTBTCore` v2 `DriverStore` loader) | Tested |
 | Built-in Realtek (`0BDA:4853`), Linux (Arch + KDE Plasma 6 Wayland, BlueZ 5.88) | Verified (BlueZ `+ Pair Joy-Con`, `fast-connectable` normal-button wakes, `hid-nintendo` + `/dev/hidraw`, `/dev/uinput` Xbox 360, `/dev/uhid` DS4 + Motion Sensors) | Verified (`btusb`) | Tested (recommended on single-adapter Linux) |
 | ASUS USB-BT500 (`0B05:190E`), Linux (`HCI_CHANNEL_USER`) | Verified (one-click Polkit setup, zero-prompt reclaim across restarts, built-in `hci0` untouched) | Verified (`btusb`) | Tested (recommended on 2+ adapter Linux) |
-| Other Realtek USB (`0BDA:*`, TP-Link UB500) and ROM dongles (CSR8510 / Barrot), Windows | Supported | Supported (v1/v2 `.bin`/`.dat` or OEM `.dll` patch containers, or ROM) | Untested, expected to work |
+| Other Realtek USB (`0BDA:*`, TP-Link UB500, Insignia NS-PA3BT5A2B22) and ROM dongles (CSR8510 / Barrot), Windows | Supported | Supported (v1/v2 `.bin`/`.dat` or OEM `.dll` patch containers, or ROM) | Untested, expected to work |
 | Intel (`8087:*`), Broadcom (`0A5C:*`), MediaTek (`0E8D:*`), Windows | Expected to work | Cold-boot firmware upload not implemented yet | Experimental |
 
 ## 7. CLI usage

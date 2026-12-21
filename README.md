@@ -78,7 +78,7 @@ Direct HCI is still young. Here is what has actually been tested on real hardwar
 | Built-in Realtek RTL8851BE (`0BDA:B850`) on Windows | Verified (~1.5 s dual pair, fast wakes) | Verified (`RTBTCore` v2 `DriverStore` loader) | Tested |
 | Built-in Realtek (`0BDA:4853`) on Linux (Arch + KDE Plasma 6 Wayland, BlueZ 5.88) | Verified (BlueZ `+ Pair Joy-Con`, `fast-connectable` normal-button wakes, `hid-nintendo` + `/dev/hidraw`, `/dev/uinput` Xbox 360, `/dev/uhid` DS4 + Motion Sensors, KDE tray) | Verified (`btusb`) | Tested (recommended for single-adapter Linux) |
 | ASUS USB-BT500 (`0B05:190E`) on Linux (`HCI_CHANNEL_USER`, Arch + KDE Plasma 6 Wayland) | Verified (one-click Polkit setup, zero-prompt reclaim across restarts, built-in `hci0` untouched) | Verified (`btusb`) | Tested (recommended for 2+ adapters on Linux) |
-| Other Realtek USB (`0BDA:*`, TP-Link UB500) and ROM dongles (CSR8510 / Barrot) on Windows | Supported | Supported (v1/v2 `.bin`/`.dat` or OEM `.dll` patch containers, or ROM) | Untested, expected to work |
+| Other Realtek USB (`0BDA:*`, TP-Link UB500, Insignia NS-PA3BT5A2B22) and ROM dongles (CSR8510 / Barrot) on Windows | Supported | Supported (v1/v2 `.bin`/`.dat` or OEM `.dll` patch containers, or ROM) | Untested, expected to work |
 | Intel (`8087:*`), Broadcom (`0A5C:*`), MediaTek (`0E8D:*`) on Windows | Expected to work | Cold-boot firmware upload not implemented yet | Experimental |
 
 Standard Bluetooth Mode works with any Windows 11 Bluetooth adapter or Linux BlueZ adapter and does not change drivers.
