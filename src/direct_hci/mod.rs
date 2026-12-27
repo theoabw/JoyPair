@@ -19,6 +19,7 @@ pub mod driver_winusb;
 pub mod firmware;
 pub mod hci;
 pub mod l2cap;
+pub(crate) mod power;
 pub mod service;
 pub mod store;
 #[cfg(target_os = "linux")]

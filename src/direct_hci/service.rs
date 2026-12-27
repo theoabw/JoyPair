@@ -18,7 +18,7 @@ use crate::input::{
 
 use super::{
     AdapterInfo, BdAddr, DirectHciEvent, HciTransport, firmware, hci::HciHost, list_adapters,
-    open_transport,
+    open_transport, power,
 };
 
 const MAX_LOG_LINES: usize = 32;
@@ -39,6 +39,12 @@ const CONNECT_TICK_RUMBLE: RumbleMotors = RumbleMotors {
 };
 const CONNECT_TICK_DURATION: Duration = Duration::from_millis(75);
 const RUMBLE_RETRY_DELAY: Duration = Duration::from_millis(500);
+// Brief pause after OS wake so USB hubs / btusb finish port reset before we
+// reopen the adapter and re-upload volatile RAM firmware (e.g. Realtek).
+const RESUME_REOPEN_INITIAL_DELAY: Duration = Duration::from_millis(800);
+const RESUME_REOPEN_RETRY_DELAY: Duration = Duration::from_millis(1500);
+const RESUME_REOPEN_MAX_ATTEMPTS: u8 = 5;
+const RESUME_RECOVERY_COOLDOWN: Duration = Duration::from_secs(5);
 
 fn release_stale_inputs(
     last_reports: &mut HashMap<BdAddr, Instant>,
@@ -397,6 +403,12 @@ impl ActiveSession {
     }
 }
 
+struct ResumeReopen {
+    adapter_id: String,
+    next_attempt: Instant,
+    attempts_left: u8,
+}
+
 struct WorkerState {
     settings: InputSettings,
     adapters: Vec<AdapterInfo>,
@@ -411,6 +423,8 @@ struct WorkerState {
     probed: bool,
     preferred_adapter_id: Option<String>,
     next_auto_probe: Instant,
+    resume_reopen: Option<ResumeReopen>,
+    last_resume_recovery: Option<Instant>,
     active: Option<ActiveSession>,
     #[cfg(target_os = "linux")]
     bonds_to_repair: std::collections::HashSet<BdAddr>,
@@ -432,6 +446,8 @@ impl WorkerState {
             probed: false,
             preferred_adapter_id: None,
             next_auto_probe: Instant::now(),
+            resume_reopen: None,
+            last_resume_recovery: None,
             active: None,
             #[cfg(target_os = "linux")]
             bonds_to_repair: Default::default(),
@@ -652,6 +668,7 @@ impl WorkerState {
                     self.next_auto_probe = Instant::now();
                     self.try_auto_start();
                 } else {
+                    self.resume_reopen = None;
                     self.stop_session(sleep_on_stop);
                 }
                 self.probed = true;
@@ -660,10 +677,12 @@ impl WorkerState {
                 adapter_id,
                 pairing_mode,
             } => {
+                self.resume_reopen = None;
                 self.start_session(adapter_id, pairing_mode);
             }
             DirectHciCommand::Stop { sleep_controllers } => {
                 self.auto_run = false;
+                self.resume_reopen = None;
                 self.stop_session(sleep_controllers);
             }
             DirectHciCommand::SetPairingMode(enabled) => {
@@ -834,6 +853,7 @@ impl WorkerState {
     }
 
     fn run_windows_driver_op(&mut self, bind_winusb: bool, instance_id: &str) {
+        self.resume_reopen = None;
         self.stop_session(true);
         self.error = None;
         #[cfg(windows)]
@@ -945,8 +965,72 @@ impl WorkerState {
         }
     }
 
+    fn handle_system_resume(&mut self, reason: &str) -> bool {
+        if self.driver_busy {
+            return false;
+        }
+        let now = Instant::now();
+        if self
+            .last_resume_recovery
+            .is_some_and(|prev| now.saturating_duration_since(prev) < RESUME_RECOVERY_COOLDOWN)
+        {
+            return false;
+        }
+        let Some(session) = self.active.as_ref() else {
+            return false;
+        };
+        let adapter_id = session.adapter.id.clone();
+        let label = session.adapter.label.clone();
+        self.push_log(format!(
+            "System resumed from sleep ({reason}); reinitializing Direct HCI on {label}..."
+        ));
+        self.stop_session(false);
+        self.error = None;
+        self.notice = Some(format!(
+            "System resumed from sleep. Reinitializing {label}..."
+        ));
+        self.resume_reopen = Some(ResumeReopen {
+            adapter_id,
+            next_attempt: now + RESUME_REOPEN_INITIAL_DELAY,
+            attempts_left: RESUME_REOPEN_MAX_ATTEMPTS,
+        });
+        self.last_resume_recovery = Some(now);
+        true
+    }
+
+    fn try_resume_reopen(&mut self) -> bool {
+        if self.active.is_some() || self.driver_busy {
+            self.resume_reopen = None;
+            return false;
+        }
+        let Some(pending) = self.resume_reopen.as_ref() else {
+            return false;
+        };
+        if Instant::now() < pending.next_attempt {
+            return false;
+        }
+        let pending = self.resume_reopen.take().unwrap();
+        self.start_session(Some(pending.adapter_id.clone()), false);
+        if self.active.is_none() {
+            if pending.attempts_left > 1 {
+                self.resume_reopen = Some(ResumeReopen {
+                    adapter_id: pending.adapter_id,
+                    next_attempt: Instant::now() + RESUME_REOPEN_RETRY_DELAY,
+                    attempts_left: pending.attempts_left - 1,
+                });
+            } else if self.auto_run {
+                self.next_auto_probe = Instant::now() + Duration::from_secs(5);
+            }
+        }
+        true
+    }
+
     fn try_auto_start(&mut self) -> bool {
-        if !self.auto_run || self.active.is_some() || self.driver_busy {
+        if !self.auto_run
+            || self.active.is_some()
+            || self.driver_busy
+            || self.resume_reopen.is_some()
+        {
             return false;
         }
         if Instant::now() < self.next_auto_probe {
@@ -1444,6 +1528,8 @@ fn run_worker(
     boost_worker_thread_priority();
 
     let mut state = WorkerState::new(initial_settings);
+    let mut resume_watcher = power::ResumeWatcher::start();
+    let mut sleep_detector = power::SleepDetector::new(power::DEFAULT_SLEEP_GAP_THRESHOLD);
     publish(&shared, state.build_snapshot());
 
     let mut last_publish = Instant::now();
@@ -1451,6 +1537,22 @@ fn run_worker(
     let mut last_idle_adapter_refresh = Instant::now();
     loop {
         if state.active.is_some() {
+            let os_resumed = resume_watcher.take_resumed();
+            let clock_gap = sleep_detector.poll();
+            if os_resumed || clock_gap.is_some() {
+                let reason = if os_resumed {
+                    "OS power event".to_string()
+                } else {
+                    format!("{}s clock gap", clock_gap.unwrap_or_default().as_secs())
+                };
+                if state.handle_system_resume(&reason) {
+                    sleep_detector.reset();
+                    publish(&shared, state.build_snapshot());
+                    last_publish = Instant::now();
+                    snapshot_dirty = false;
+                    continue;
+                }
+            }
             let mut immediate_publish = false;
             loop {
                 match command_rx.try_recv() {
@@ -1491,6 +1593,10 @@ fn run_worker(
                 snapshot_dirty = false;
             }
         } else {
+            // Drain any stale resume notifications while idle so a freshly
+            // started session is not immediately torn down on its first tick.
+            let _ = resume_watcher.take_resumed();
+            sleep_detector.reset();
             match command_rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(cmd) => {
                     dispatch_cmd(&shared, &mut state, cmd);
@@ -1498,7 +1604,7 @@ fn run_worker(
                     last_publish = Instant::now();
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if state.try_auto_start() {
+                    if state.try_resume_reopen() || state.try_auto_start() {
                         publish(&shared, state.build_snapshot());
                         last_publish = Instant::now();
                     } else if last_idle_adapter_refresh.elapsed() >= Duration::from_secs(2) {
@@ -1616,5 +1722,78 @@ mod tests {
         assert!(!snap.merge_joycons);
         assert!(snap.swap_ab_xy);
         assert!(snap.controllers.is_empty());
+    }
+
+    struct DummyTransport;
+
+    impl HciTransport for DummyTransport {
+        fn send_cmd(&mut self, _opcode: u16, _params: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_acl(&mut self, _handle: u16, _pb_flag: u8, _payload: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn poll_packet(&mut self, _timeout_ms: u32) -> Result<Option<super::super::HciInbound>, String> {
+            Ok(None)
+        }
+    }
+
+    fn dummy_active_session(id: &str) -> ActiveSession {
+        ActiveSession {
+            transport: Box::new(DummyTransport),
+            host: HciHost::new(false),
+            adapter: AdapterInfo {
+                id: id.into(),
+                instance_id: None,
+                label: "Test Bluetooth Radio".into(),
+                vid: 0x0BDA,
+                pid: 0xB850,
+                direct_ready: true,
+                driver_hint: "WinUSB".into(),
+                is_external: Some(true),
+            },
+            firmware_status: "test".into(),
+            pairing_mode: false,
+            pairing_deadline: None,
+            live: BTreeMap::new(),
+            last_reports: HashMap::new(),
+            silent_since: HashMap::new(),
+            nudged_silent: HashSet::new(),
+            connect_tick_off_at: HashMap::new(),
+            last_dead_link_at: None,
+            pending_rumble: BTreeMap::new(),
+            rumble_retry_at: Instant::now(),
+            reconnect_ms: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            new_bonds: Default::default(),
+            #[cfg(target_os = "linux")]
+            hid_connections: Default::default(),
+        }
+    }
+
+    #[test]
+    fn system_resume_schedules_reopen_and_coalesces_duplicates() {
+        let mut state = WorkerState::new(InputSettings::default());
+        state.auto_run = true;
+        state.active = Some(dummy_active_session("usb-bt-test"));
+
+        assert!(state.handle_system_resume("OS power event"));
+        assert!(state.active.is_none());
+        let pending = state.resume_reopen.as_ref().expect("reopen should be scheduled");
+        assert_eq!(pending.adapter_id, "usb-bt-test");
+        assert_eq!(pending.attempts_left, RESUME_REOPEN_MAX_ATTEMPTS);
+        // Auto-start must wait for the resume reopen delay instead of racing it.
+        assert!(!state.try_auto_start());
+
+        // Duplicate resume event within cooldown is coalesced even if a session is active.
+        state.active = Some(dummy_active_session("usb-bt-test"));
+        assert!(!state.handle_system_resume("15s clock gap"));
+        assert!(state.active.is_some());
+
+        // Explicit Stop cancels any pending resume reopen.
+        state.handle_command(DirectHciCommand::Stop {
+            sleep_controllers: false,
+        });
+        assert!(state.resume_reopen.is_none());
     }
 }
