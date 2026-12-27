@@ -95,6 +95,19 @@ const REALTEK_CHIPS: &[RealtekChipHint] = &[
         ],
         config_patterns: &["rtl8761b_config", "rtl8761bu_config"],
     },
+    // Insignia NS-PA3BT5A2B22 (Realtek RTL8761BU, Best Buy vendor ID)
+    RealtekChipHint {
+        vid: 0x6655,
+        pid: 0x8771,
+        default_lmp_subver: 0x8761,
+        fw_patterns: &[
+            "rtl8761b_fw",
+            "rtl8761bu_fw",
+            "rtl8761b_mp_chip",
+            "rtl8761bu_mp_chip",
+        ],
+        config_patterns: &["rtl8761b_config", "rtl8761bu_config"],
+    },
     RealtekChipHint {
         vid: REALTEK_VID,
         pid: 0xB852,
