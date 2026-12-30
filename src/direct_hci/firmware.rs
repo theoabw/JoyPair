@@ -122,6 +122,14 @@ const REALTEK_CHIPS: &[RealtekChipHint] = &[
         fw_patterns: &["rtl8821c_fw", "rtl8821cu_fw", "rtl8821c_mp_chip"],
         config_patterns: &["rtl8821c_config", "rtl8821cu_config"],
     },
+    // Realtek RTL8821CE combo card (Wi-Fi 10EC:C821 / BT 0BDA:C829)
+    RealtekChipHint {
+        vid: REALTEK_VID,
+        pid: 0xC829,
+        default_lmp_subver: 0x8821,
+        fw_patterns: &["rtl8821c_fw", "rtl8821cu_fw", "rtl8821c_mp_chip"],
+        config_patterns: &["rtl8821c_config", "rtl8821cu_config"],
+    },
     RealtekChipHint {
         vid: REALTEK_VID,
         pid: 0xB00C,
@@ -130,6 +138,13 @@ const REALTEK_CHIPS: &[RealtekChipHint] = &[
         config_patterns: &["rtl8822c_config", "rtl8822cu_config"],
     },
 ];
+
+#[cfg(not(target_os = "linux"))]
+fn find_realtek_chip(vid: u16, pid: u16) -> Option<&'static RealtekChipHint> {
+    REALTEK_CHIPS
+        .iter()
+        .find(|c| c.vid == vid && c.pid == pid)
+}
 
 /// Ensure the Bluetooth controller has usable firmware before HCI host init.
 /// Returns a human-readable status note for logging.
@@ -149,9 +164,7 @@ pub fn ensure_adapter_firmware(
 
     #[cfg(not(target_os = "linux"))]
     {
-        let chip = REALTEK_CHIPS
-            .iter()
-            .find(|c| c.vid == info.vid && c.pid == info.pid);
+        let chip = find_realtek_chip(info.vid, info.pid);
         if info.vid != REALTEK_VID && chip.is_none() {
             return Ok(format!(
                 "Adapter {:04X}:{:04X}: using resident/ROM firmware (no upload required).",
@@ -565,6 +578,37 @@ mod tests {
         assert_eq!(
             search_dir_for_pattern(&dir, &["rtl8761b_mp_chip"], 0, true),
             Some(realtek_dll)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn resolves_rtl8821ce_c829_and_matches_8821c_firmware_only() {
+        let chip = find_realtek_chip(REALTEK_VID, 0xC829)
+            .expect("0BDA:C829 (RTL8821CE) should be in REALTEK_CHIPS");
+        assert_eq!(chip.default_lmp_subver, 0x8821);
+
+        let dir = std::env::temp_dir().join(format!(
+            "joypair-c829-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // DriverStore packages commonly bundle both RTL8822C and RTL8821C patches.
+        let wrong_chip = dir.join("rtl8822c_mp_chip_new.dat");
+        fs::write(&wrong_chip, b"Realtech\x01\x02\x03\x04\x00\x00\x00\x00").unwrap();
+        assert_eq!(search_dir_for_pattern(&dir, chip.fw_patterns, 0, true), None);
+
+        let right_chip = dir.join("rtl8821c_mp_chip_new.dat");
+        fs::write(&right_chip, b"Realtech\x01\x02\x03\x04\x00\x00\x00\x00").unwrap();
+        assert_eq!(
+            search_dir_for_pattern(&dir, chip.fw_patterns, 0, true),
+            Some(right_chip)
         );
         let _ = fs::remove_dir_all(&dir);
     }
